@@ -1,0 +1,99 @@
+# Spec 03 — Plugin API v0: manifest and lifecycle
+
+## Purpose
+Typed, versioned extension points; mandatory manifest; full lifecycle.
+Two families in Phase 0: `model-provider` and `harness`. Steps 0.4–0.5,
+exit criterion 2 (EX-PLUG-10).
+
+## Requirements covered
+EX-PLUG-1 (light core, enable/disable), EX-PLUG-2 (typed versioned
+extension points), EX-PLUG-3 (mandatory manifest), EX-PLUG-4 (lifecycle),
+EX-PLUG-6 (core rules prime), EX-PLUG-7 (API versioning), EX-PLUG-10
+(modularity acceptance test), EX-FOUR-1 (two distinct interfaces),
+EX-FOUR-2 (capability sheet, declared side).
+
+## Behaviour
+
+### Extension points (v0)
+- `model-provider`: `capabilities() -> CapabilitySheet`,
+  `complete(messages, options) -> {content, usage}`.
+- `harness`: `capabilities() -> CapabilitySheet`,
+  `run(task, workdir, permissions, timeout) -> {status, summary, log}`.
+- A harness is a complete delegated agent, never simulated as a model API,
+  and vice versa (EX-FOUR-1).
+- Unknown family or incompatible plugin-API version → installation refused
+  with the reason shown. Plugin API version is semver; core accepts same
+  major, `>=` minor it implements; deprecation policy per EX-PLUG-7.
+
+### Manifest `plugin.toml` (all fields mandatory unless marked optional)
+```toml
+id = "echo-provider"          # [a-z0-9-], unique
+name = "Echo Provider"
+version = "0.1.0"             # semver
+author = "..."
+licence = "Apache-2.0"
+family = "model-provider"     # or "harness"
+plugin_api = "0.1"            # API version implemented
+execution = "wasm"            # or "subprocess"
+entrypoint = "echo_provider.wasm"  # artefact, relative to plugin dir
+
+[permissions]
+network_domains = []          # empty = no network
+directories = []              # relative dirs granted, beyond own data dir
+secrets = []                  # named secrets it may receive, one by one
+tools = []                    # tool names it may call back into
+```
+- Incomplete manifest, unknown permission key, unknown family, path
+  traversal in `entrypoint`/`directories`, or artefact hash mismatch →
+  refused, reason shown, nothing installed.
+- Artefact hash (SHA-256) recorded at install, verified before activation.
+- A plugin requesting a capability that violates core rules (messaging
+  write, confidentiality lowering, self-widening permissions) is refused
+  at install, not merely unused (EX-PLUG-6).
+
+### Lifecycle
+- States: `installed → active ⇄ disabled → uninstalled`.
+- Install: from a local directory (archive/OCI later phases). Copies or
+  registers the artefact under the plugins data dir; records manifest,
+  granted permissions, hash. No auto-install, ever.
+- Activate: verifies hash + API compatibility, starts host (spec 04/05),
+  registers in routing/extension registry.
+- Disable: stops processes/instances, removes from registry, keeps data
+  and config, no core restart.
+- Uninstall: explicit choice `keep_data` or `erase_data`; removes artefact
+  and registry entry.
+- Every transition audit-logged; a failed transition leaves the previous
+  state and records the reason.
+- A plugin that is not installed is not loaded, not listed as an available
+  feature, and costs no memory (EX-PLUG-1).
+
+## Edge cases and errors
+- Installing an id that already exists: refused (update flow is a later
+  phase; never silent overwrite).
+- Activating a plugin whose artefact changed on disk: hash mismatch →
+  refused, stays `installed`, audit-logged.
+- Plugin crashes on activation: state returns to `installed`, reason kept,
+  core unaffected.
+- Disabling a plugin with a job in flight: job fails with
+  `plugin_disabled`, plugin still disables.
+
+## Acceptance criteria
+1. EX-PLUG-10: fake provider + fake harness install/activate/disable/
+   uninstall with zero core code change and no core restart, in CI.
+2. Every invalid-manifest case above is refused with a specific reason.
+3. Disabled plugin is absent from the extension registry and its processes
+   are gone; its data survives disable and `keep_data` uninstall.
+
+## Tests to write
+- `ex_plug_10_fake_provider_and_harness_lifecycle`
+- `manifest_missing_field_refused`
+- `manifest_unknown_permission_refused`
+- `manifest_path_traversal_refused`
+- `incompatible_plugin_api_refused`
+- `hash_mismatch_blocks_activation`
+- `disable_removes_from_registry_keeps_data`
+- `core_rule_violating_permission_refused_at_install`
+
+## Out of scope
+Registry, updates with permission diff, OCI artefacts, other families
+(image, decision, audio, connector, space, channel), public SDK (Phase 4).
