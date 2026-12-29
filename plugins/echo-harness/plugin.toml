@@ -1,0 +1,15 @@
+id = "echo-harness"
+name = "Echo Harness"
+version = "0.1.0"
+author = "Myrias contributors"
+licence = "Apache-2.0"
+family = "harness"
+plugin_api = "0.1"
+execution = "subprocess"
+entrypoint = "echo_harness.py"
+
+[permissions]
+network_domains = []
+directories = []
+secrets = []
+tools = []

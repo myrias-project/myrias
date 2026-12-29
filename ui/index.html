@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Myrias</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 1rem; max-width: 42rem; }
+  h1 { font-size: 1.4rem; } section { margin-top: 1.2rem; }
+  .job { padding: .4rem 0; border-bottom: 1px solid #ddd; font-size: .9rem; }
+  .spinner { display: inline-block; width: .8em; height: .8em; margin-right: .4em;
+    border: 2px solid #888; border-top-color: transparent; border-radius: 50%;
+    animation: spin .8s linear infinite; vertical-align: -0.1em; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  button { padding: .5rem 1rem; font-size: 1rem; }
+</style>
+</head>
+<body>
+<h1>Myrias — Phase 0</h1>
+<p>Many agents. One home. Yours.</p>
+<section><h2>Agents</h2><div id="agents">loading…</div></section>
+<section><h2>Jobs</h2>
+  <button id="launch">Launch fake task</button>
+  <div id="jobs">loading…</div>
+</section>
+<script>
+const token = localStorage.getItem("myrias_token") || "";
+const headers = token ? { "Authorization": "Bearer " + token } : {};
+async function get(path) {
+  const r = await fetch(path, { headers });
+  if (!r.ok) throw new Error(path + " -> " + r.status);
+  return r.json();
+}
+async function refresh() {
+  try {
+    const { agents } = await get("/api/v1/agents");
+    document.getElementById("agents").textContent =
+      agents.map(a => `${a.name} (${a.kind})`).join(", ") || "none";
+    const { jobs } = await get("/api/v1/jobs");
+    document.getElementById("jobs").innerHTML = jobs.map(j => {
+      const running = j.state === "running" || j.state === "pending";
+      const spin = running ? '<span class="spinner"></span>' : "";
+      return `<div class="job">${spin}${j.kind} — ${j.state}` +
+        (j.failure_reason ? ` (${j.failure_reason})` : "") + `</div>`;
+    }).join("") || "no jobs yet";
+  } catch (e) {
+    document.getElementById("jobs").textContent = "error: " + e.message;
+  }
+}
+document.getElementById("launch").onclick = async () => {
+  const { agents } = await get("/api/v1/agents");
+  await fetch("/api/v1/jobs", {
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ kind: "delegate",
+      payload: { objective: "fake task from the static page" },
+      agent_id: agents[0] && agents[0].id }),
+  });
+  refresh();
+};
+refresh();
+setInterval(refresh, 2000); // animation reflects real server state (EX-CTX-3)
+</script>
+</body>
+</html>

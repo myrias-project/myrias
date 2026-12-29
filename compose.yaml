@@ -1,0 +1,21 @@
+# Myrias Phase 0 deployment (spec 07). Works on plain Docker and as a
+# TrueNAS custom app. No secret values in this file: pass them via the
+# environment or a secrets file outside version control.
+services:
+  myrias:
+    build: .
+    image: myrias:local
+    restart: unless-stopped
+    ports:
+      - "8787:8787"
+    environment:
+      MYRIAS_BIND: "0.0.0.0:8787"
+      MYRIAS_DATA_DIR: "/data"
+      # MYRIAS_MASTER_KEY: set outside version control
+      # MYRIAS_API_TOKEN: set outside version control (recommended)
+    volumes:
+      - myrias-data:/data
+    # Phase 0 budgets: core idle RAM < 256 MiB, image < 200 MiB.
+    # mem_limit: 512m
+volumes:
+  myrias-data:

@@ -1,0 +1,182 @@
+//! Shared plugin types and manifest validation (spec 03).
+use serde::{Deserialize, Serialize};
+
+/// Plugin API version implemented by this core.
+pub const PLUGIN_API_VERSION: &str = "0.1";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginFamily {
+    ModelProvider,
+    Harness,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Execution {
+    Wasm,
+    Subprocess,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Permissions {
+    #[serde(default)]
+    pub network_domains: Vec<String>,
+    #[serde(default)]
+    pub directories: Vec<String>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub licence: String,
+    pub family: PluginFamily,
+    pub plugin_api: String,
+    pub execution: Execution,
+    pub entrypoint: String,
+    #[serde(default)]
+    pub permissions: Permissions,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ManifestError {
+    #[error("invalid manifest: {0}")]
+    Invalid(String),
+    #[error("incompatible plugin API version: {0}")]
+    IncompatibleApi(String),
+    #[error("permission violates core rules: {0}")]
+    CoreRuleViolation(String),
+}
+
+fn is_safe_relative(p: &str) -> bool {
+    !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|s| s == ".." || s.is_empty())
+}
+
+impl Manifest {
+    pub fn parse(toml_text: &str) -> Result<Self, ManifestError> {
+        let m: Manifest =
+            toml::from_str(toml_text).map_err(|e| ManifestError::Invalid(e.to_string()))?;
+        m.validate()?;
+        Ok(m)
+    }
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        let bad = |s: &str| ManifestError::Invalid(s.to_string());
+        if self.id.is_empty()
+            || !self
+                .id
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Err(bad("id must match [a-z0-9-]"));
+        }
+        for (f, v) in [
+            ("name", &self.name),
+            ("version", &self.version),
+            ("author", &self.author),
+            ("licence", &self.licence),
+        ] {
+            if v.trim().is_empty() {
+                return Err(bad(&format!("{f} must not be empty")));
+            }
+        }
+        if self.plugin_api != PLUGIN_API_VERSION {
+            return Err(ManifestError::IncompatibleApi(self.plugin_api.clone()));
+        }
+        if !is_safe_relative(&self.entrypoint) {
+            return Err(bad("entrypoint must be a safe relative path"));
+        }
+        for d in &self.permissions.directories {
+            if !is_safe_relative(d) {
+                return Err(bad("permission directory must be a safe relative path"));
+            }
+        }
+        for t in &self.permissions.tools {
+            let t = t.to_ascii_lowercase();
+            if t.contains("messaging.send")
+                || t.contains("send_message")
+                || t.contains("lower_confidentiality")
+                || t.contains("widen_permissions")
+            {
+                return Err(ManifestError::CoreRuleViolation(t));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CapabilitySheet {
+    pub family: PluginFamily,
+    #[serde(default)]
+    pub tool_calls: bool,
+    #[serde(default)]
+    pub streaming: bool,
+    #[serde(default)]
+    pub context_tokens: Option<u64>,
+    #[serde(default)]
+    pub cost_model: String,
+    #[serde(default)]
+    pub confidentiality: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const GOOD: &str = r#"
+id = "echo-harness"
+name = "Echo Harness"
+version = "0.1.0"
+author = "Myrias contributors"
+licence = "Apache-2.0"
+family = "harness"
+plugin_api = "0.1"
+execution = "subprocess"
+entrypoint = "echo_harness.py"
+[permissions]
+network_domains = []
+directories = []
+secrets = []
+tools = []
+"#;
+    #[test]
+    fn valid_manifest_parses() {
+        assert!(Manifest::parse(GOOD).is_ok());
+    }
+    #[test]
+    fn manifest_missing_field_refused() {
+        assert!(Manifest::parse(&GOOD.replace("author = \"Myrias contributors\"\n", "")).is_err());
+    }
+    #[test]
+    fn manifest_unknown_permission_refused() {
+        assert!(
+            Manifest::parse(&GOOD.replace("tools = []", "tools = []\nroot_access = true")).is_err()
+        );
+    }
+    #[test]
+    fn manifest_path_traversal_refused() {
+        assert!(Manifest::parse(&GOOD.replace("echo_harness.py", "../escape.py")).is_err());
+    }
+    #[test]
+    fn incompatible_plugin_api_refused() {
+        assert!(matches!(
+            Manifest::parse(&GOOD.replace("\"0.1\"", "\"9.9\"")),
+            Err(ManifestError::IncompatibleApi(_))
+        ));
+    }
+    #[test]
+    fn core_rule_violating_permission_refused_at_install() {
+        assert!(matches!(
+            Manifest::parse(&GOOD.replace("tools = []", "tools = [\"messaging.send\"]")),
+            Err(ManifestError::CoreRuleViolation(_))
+        ));
+    }
+}

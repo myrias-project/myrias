@@ -1,0 +1,11 @@
+[package]
+name = "myrias"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace=true
+axum.workspace=true
+myrias-core={path="../myrias-core"}
+myrias-api={path="../myrias-api"}
