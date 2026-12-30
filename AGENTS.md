@@ -49,7 +49,7 @@ docs/backlog.md             ordered atomic tasks for agents
 plugins/                    reference fake plugins (echo-*)
 migrations/                 versioned SQL
 ui/                         static page (Phase 0)
-tests/                      cross-crate integration tests (incl. EX-PLUG-10)
+crates/myrias/tests/         cross-crate integration tests (incl. EX-PLUG-10)
 ```
 
 Nested `AGENTS.md` files in `crates/`, `plugins/` and `specs/` add local

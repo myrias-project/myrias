@@ -19,6 +19,10 @@
 <body>
 <h1>Myrias — Phase 0</h1>
 <p>Many agents. One home. Yours.</p>
+<section id="auth-box" style="margin-top:.8rem">
+  <input id="token-input" type="password" placeholder="API token (if required)" style="padding:.35rem;width:16rem">
+  <button id="token-save">Save token</button>
+</section>
 <section><h2>Agents</h2><div id="agents">loading…</div></section>
 <section><h2>Plugins</h2><div id="plugins">loading…</div></section>
 <section><h2>Jobs</h2>
@@ -26,15 +30,17 @@
   <div id="jobs">loading…</div>
 </section>
 <script>
-const token = localStorage.getItem("myrias_token") || "";
-const headers = token ? { "Authorization": "Bearer " + token } : {};
+function authHeaders() {
+  const token = localStorage.getItem("myrias_token") || "";
+  return token ? { "Authorization": "Bearer " + token } : {};
+}
 async function get(path) {
-  const r = await fetch(path, { headers });
+  const r = await fetch(path, { headers: authHeaders() });
   if (!r.ok) throw new Error(path + " -> " + r.status);
   return r.json();
 }
 async function post(path, body) {
-  const opts = { method: "POST", headers: { ...headers } };
+  const opts = { method: "POST", headers: { ...authHeaders() } };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -43,6 +49,12 @@ async function post(path, body) {
   if (!r.ok) throw new Error(path + " -> " + r.status);
   return r.json();
 }
+document.getElementById("token-save").onclick = () => {
+  const v = document.getElementById("token-input").value.trim();
+  if (v) localStorage.setItem("myrias_token", v);
+  else localStorage.removeItem("myrias_token");
+  refresh();
+};
 function renderPlugins(plugins) {
   const root = document.getElementById("plugins");
   root.replaceChildren();
