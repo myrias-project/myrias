@@ -155,10 +155,15 @@ impl Core {
         Ok(())
     }
     pub fn list_audit(&self, limit: i64) -> Result<Vec<AuditEntry>> {
+        self.list_audit_paged(limit, 0)
+    }
+    /// Paginated read-only audit log query (spec 06).
+    pub fn list_audit_paged(&self, limit: i64, offset: i64) -> Result<Vec<AuditEntry>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id,ts,actor_kind,actor_id,action,target FROM audit_log ORDER BY id DESC LIMIT ?1")?;
-        let rows = stmt.query_map(params![limit], |r| {
+            "SELECT id,ts,actor_kind,actor_id,action,target FROM audit_log ORDER BY id DESC LIMIT ?1 OFFSET ?2",
+        )?;
+        let rows = stmt.query_map(params![limit, offset], |r| {
             Ok(AuditEntry {
                 id: r.get(0)?,
                 ts: r.get(1)?,
@@ -329,9 +334,20 @@ impl Core {
     }
     /// Scoped read: only ever returns items of `agent_id` (spec 01).
     pub fn list_memory(&self, agent_id: &str, limit: i64) -> Result<Vec<MemoryItem>> {
+        self.list_memory_paged(agent_id, limit, 0)
+    }
+    /// Paginated scoped memory read (specs 01 and 06).
+    pub fn list_memory_paged(
+        &self,
+        agent_id: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<MemoryItem>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id,agent_id,layer,content,provenance_kind,provenance_source,confidentiality,created_at FROM memory_items WHERE agent_id=?1 ORDER BY created_at LIMIT ?2")?;
-        let rows = stmt.query_map(params![agent_id, limit], |r| {
+        let mut stmt = conn.prepare(
+            "SELECT id,agent_id,layer,content,provenance_kind,provenance_source,confidentiality,created_at FROM memory_items WHERE agent_id=?1 ORDER BY created_at LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![agent_id, limit, offset], |r| {
             Ok(MemoryItem {
                 id: r.get(0)?,
                 agent_id: r.get(1)?,

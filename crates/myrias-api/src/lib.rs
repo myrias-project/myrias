@@ -1,6 +1,7 @@
 //! Axum HTTP API (spec 06). Handlers translate HTTP <-> core, no business rules.
 use axum::{
-    extract::{Path, State},
+    body::{Body, Bytes},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
     routing::{get, post},
@@ -10,6 +11,27 @@ use myrias_core::Core;
 use myrias_plugin_host::{HostError, PluginHost};
 use serde::Deserialize;
 use std::sync::Arc;
+
+/// Maximum accepted JSON request body size (spec 06: oversized -> 413).
+pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
+const DEFAULT_PAGE_LIMIT: i64 = 200;
+const MAX_PAGE_LIMIT: i64 = 500;
+
+#[derive(Deserialize)]
+struct PageParams {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+impl PageParams {
+    fn resolved(&self) -> (i64, i64) {
+        let limit = self
+            .limit
+            .unwrap_or(DEFAULT_PAGE_LIMIT)
+            .clamp(1, MAX_PAGE_LIMIT);
+        let offset = self.offset.unwrap_or(0).max(0);
+        (limit, offset)
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -76,10 +98,13 @@ async fn agent_memory(
     State(s): State<AppState>,
     h: HeaderMap,
     Path(id): Path<String>,
+    Query(page): Query<PageParams>,
 ) -> axum::response::Response {
     auth!(s, h);
-    match s.core.list_memory(&id, 200) {
-        Ok(m) => Json(serde_json::json!({"memory": m})).into_response(),
+    let (limit, offset) = page.resolved();
+    match s.core.list_memory_paged(&id, limit, offset) {
+        Ok(m) => Json(serde_json::json!({"memory": m, "limit": limit, "offset": offset}))
+            .into_response(),
         Err(e) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -98,9 +123,31 @@ struct CreateJob {
 async fn create_job(
     State(s): State<AppState>,
     h: HeaderMap,
-    Json(body): Json<CreateJob>,
+    body: Body,
 ) -> axum::response::Response {
     auth!(s, h);
+    let raw: Bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "request body exceeds maximum allowed size",
+            )
+            .into_response();
+        }
+    };
+    let body: CreateJob = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "bad_json",
+                &format!("malformed JSON: {e}"),
+            )
+            .into_response();
+        }
+    };
     if let Some(agent_id) = &body.agent_id {
         match s.core.get_agent(agent_id) {
             Ok(a) if a.disabled_at.is_some() => {
@@ -152,10 +199,17 @@ async fn list_jobs(State(s): State<AppState>, h: HeaderMap) -> axum::response::R
         .into_response(),
     }
 }
-async fn list_audit(State(s): State<AppState>, h: HeaderMap) -> axum::response::Response {
+async fn list_audit(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Query(page): Query<PageParams>,
+) -> axum::response::Response {
     auth!(s, h);
-    match s.core.list_audit(200) {
-        Ok(a) => Json(serde_json::json!({"audit": a})).into_response(),
+    let (limit, offset) = page.resolved();
+    match s.core.list_audit_paged(limit, offset) {
+        Ok(a) => {
+            Json(serde_json::json!({"audit": a, "limit": limit, "offset": offset})).into_response()
+        }
         Err(e) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -480,5 +534,85 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert!(body_text(resp).await.contains("job_not_found"));
+    }
+    #[tokio::test]
+    async fn malformed_json_returns_json_400() {
+        let resp = app(None)
+            .oneshot(
+                Request::post("/api/v1/jobs")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{not-valid-json"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(resp).await.contains("\"bad_json\""));
+    }
+    #[tokio::test]
+    async fn oversized_body_returns_json_413() {
+        let huge = "a".repeat(MAX_REQUEST_BODY_BYTES + 128);
+        let resp = app(None)
+            .oneshot(
+                Request::post("/api/v1/jobs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"kind":"echo","payload":"{huge}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(body_text(resp).await.contains("\"payload_too_large\""));
+    }
+    #[tokio::test]
+    async fn memory_and_audit_routes_support_pagination() {
+        let core = Arc::new(Core::open_in_memory(None).unwrap());
+        let main = core.main_agent().unwrap();
+        for i in 0..5 {
+            core.add_memory(
+                &main.id,
+                "durable",
+                &format!("fact-{i}"),
+                "user",
+                "test",
+                "C1",
+            )
+            .unwrap();
+            core.audit("user", "", "test.event", &format!("t-{i}"))
+                .unwrap();
+        }
+        let app = router(AppState {
+            core,
+            plugins: Arc::new(PluginHost::new()),
+            api_token: None,
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v1/agents/{}/memory?limit=2&offset=1", main.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["memory"].as_array().unwrap().len(), 2);
+        assert_eq!(v["limit"], 2);
+        assert_eq!(v["offset"], 1);
+
+        let resp = app
+            .oneshot(
+                Request::get("/api/v1/audit?limit=3&offset=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["audit"].as_array().unwrap().len(), 3);
+        assert_eq!(v["limit"], 3);
+        assert_eq!(v["offset"], 1);
     }
 }
