@@ -89,6 +89,10 @@ touching the Rust core. The plugin SDK (TypeScript and Rust reference
 implementations, Python template) and conformance tests are part of the
 roadmap above. Until then, issues and design discussion are welcome.
 
+<p align="center">
+  <img src="assets/briareos-mascotte.webp" alt="Briareos, the Myrias mascot, holding a magnifying glass, a lantern, letters, a calendar and other everyday tools" width="720">
+</p>
+
 ## License
 
 Apache-2.0 for the core and SDK. Plugins keep their own licenses.
