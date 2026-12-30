@@ -15,10 +15,12 @@
 
 ---
 
-> **Status: early design.** Myrias is being built in the open. The specification
-> is written; the Phase 0 prototype (Rust core, plugin API, first agent) is next.
-> Star the repository to follow along — there is nothing to install yet, and we
-> would rather say so than pretend otherwise.
+> **Status: Phase 0 vertical slice implemented.** The Rust core (agents,
+> scoped SQLite/FTS5 memory, `age` secrets, append-only audit log, job queue
+> and bounded delegation), subprocess and Wasmtime WASM plugin hosts, HTTP API,
+> minimal static UI, and both automated exit criteria (`EX-PLUG-10` included)
+> are implemented and tested. NAS acceptance measurement (Step 0.7) and the
+> Phase 1 usable MVP are next.
 
 ## What is Myrias?
 
