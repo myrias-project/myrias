@@ -103,8 +103,9 @@ async fn agent_memory(
     auth!(s, h);
     let (limit, offset) = page.resolved();
     match s.core.list_memory_paged(&id, limit, offset) {
-        Ok(m) => Json(serde_json::json!({"memory": m, "limit": limit, "offset": offset}))
-            .into_response(),
+        Ok(m) => {
+            Json(serde_json::json!({"memory": m, "limit": limit, "offset": offset})).into_response()
+        }
         Err(e) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -556,7 +557,9 @@ mod tests {
             .oneshot(
                 Request::post("/api/v1/jobs")
                     .header("content-type", "application/json")
-                    .body(Body::from(format!(r#"{{"kind":"echo","payload":"{huge}"}}"#)))
+                    .body(Body::from(format!(
+                        r#"{{"kind":"echo","payload":"{huge}"}}"#
+                    )))
                     .unwrap(),
             )
             .await
@@ -589,9 +592,12 @@ mod tests {
         let resp = app
             .clone()
             .oneshot(
-                Request::get(format!("/api/v1/agents/{}/memory?limit=2&offset=1", main.id))
-                    .body(Body::empty())
-                    .unwrap(),
+                Request::get(format!(
+                    "/api/v1/agents/{}/memory?limit=2&offset=1",
+                    main.id
+                ))
+                .body(Body::empty())
+                .unwrap(),
             )
             .await
             .unwrap();
