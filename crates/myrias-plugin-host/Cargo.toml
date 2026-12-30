@@ -9,4 +9,6 @@ serde.workspace=true
 serde_json.workspace=true
 thiserror.workspace=true
 sha2.workspace=true
+wasmtime.workspace=true
+wasmtime-wasi.workspace=true
 myrias-plugin-sdk={path="../myrias-plugin-sdk"}

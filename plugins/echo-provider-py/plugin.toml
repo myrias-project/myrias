@@ -1,0 +1,15 @@
+id = "echo-provider-py"
+name = "Echo Provider (Python)"
+version = "0.1.0"
+author = "Myrias contributors"
+licence = "Apache-2.0"
+family = "model-provider"
+plugin_api = "0.1"
+execution = "subprocess"
+entrypoint = "echo_provider.py"
+
+[permissions]
+network_domains = []
+directories = []
+secrets = []
+tools = []

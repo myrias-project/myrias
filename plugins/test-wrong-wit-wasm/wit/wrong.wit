@@ -1,0 +1,9 @@
+package myrias:plugin@9.9.0;
+
+interface model-provider {
+    ping: func() -> string;
+}
+
+world model-provider-plugin {
+    export model-provider;
+}
