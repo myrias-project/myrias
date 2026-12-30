@@ -61,6 +61,22 @@ fn is_safe_relative(p: &str) -> bool {
     !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|s| s == ".." || s.is_empty())
 }
 
+fn is_compatible_api(plugin_api: &str, core_api: &str) -> bool {
+    let parse = |s: &str| -> Option<(u64, u64)> {
+        let mut parts = s.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((major, minor))
+    };
+    match (parse(plugin_api), parse(core_api)) {
+        (Some((pmaj, pmin)), Some((cmaj, cmin))) => pmaj == cmaj && pmin >= cmin,
+        _ => false,
+    }
+}
+
 impl Manifest {
     pub fn parse(toml_text: &str) -> Result<Self, ManifestError> {
         let m: Manifest =
@@ -88,7 +104,7 @@ impl Manifest {
                 return Err(bad(&format!("{f} must not be empty")));
             }
         }
-        if self.plugin_api != PLUGIN_API_VERSION {
+        if !is_compatible_api(&self.plugin_api, PLUGIN_API_VERSION) {
             return Err(ManifestError::IncompatibleApi(self.plugin_api.clone()));
         }
         if !is_safe_relative(&self.entrypoint) {
@@ -171,6 +187,14 @@ tools = []
             Manifest::parse(&GOOD.replace("\"0.1\"", "\"9.9\"")),
             Err(ManifestError::IncompatibleApi(_))
         ));
+        assert!(matches!(
+            Manifest::parse(&GOOD.replace("\"0.1\"", "\"0.0\"")),
+            Err(ManifestError::IncompatibleApi(_))
+        ));
+    }
+    #[test]
+    fn compatible_plugin_api_minor_accepted() {
+        assert!(Manifest::parse(&GOOD.replace("\"0.1\"", "\"0.2\"")).is_ok());
     }
     #[test]
     fn core_rule_violating_permission_refused_at_install() {
