@@ -7,18 +7,20 @@
 <style>
   body { font-family: system-ui, sans-serif; margin: 1rem; max-width: 42rem; }
   h1 { font-size: 1.4rem; } section { margin-top: 1.2rem; }
-  .job { padding: .4rem 0; border-bottom: 1px solid #ddd; font-size: .9rem; }
+  .row { padding: .4rem 0; border-bottom: 1px solid #ddd; font-size: .9rem;
+    display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
   .spinner { display: inline-block; width: .8em; height: .8em; margin-right: .4em;
     border: 2px solid #888; border-top-color: transparent; border-radius: 50%;
     animation: spin .8s linear infinite; vertical-align: -0.1em; }
   @keyframes spin { to { transform: rotate(360deg); } }
-  button { padding: .5rem 1rem; font-size: 1rem; }
+  button { padding: .4rem .8rem; font-size: .9rem; }
 </style>
 </head>
 <body>
 <h1>Myrias — Phase 0</h1>
 <p>Many agents. One home. Yours.</p>
 <section><h2>Agents</h2><div id="agents">loading…</div></section>
+<section><h2>Plugins</h2><div id="plugins">loading…</div></section>
 <section><h2>Jobs</h2>
   <button id="launch">Launch fake task</button>
   <div id="jobs">loading…</div>
@@ -31,30 +33,85 @@ async function get(path) {
   if (!r.ok) throw new Error(path + " -> " + r.status);
   return r.json();
 }
+async function post(path, body) {
+  const opts = { method: "POST", headers: { ...headers } };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error(path + " -> " + r.status);
+  return r.json();
+}
+function renderPlugins(plugins) {
+  const root = document.getElementById("plugins");
+  root.replaceChildren();
+  if (!plugins.length) {
+    root.textContent = "no plugins installed";
+    return;
+  }
+  for (const p of plugins) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const info = document.createElement("span");
+    info.textContent = `${p.name || p.id} (${p.family}, ${p.execution}) — ${p.state}`;
+    const btn = document.createElement("button");
+    const isActive = p.state === "active";
+    btn.textContent = isActive ? "Disable" : "Activate";
+    btn.onclick = async () => {
+      try {
+        await post(`/api/v1/plugins/${encodeURIComponent(p.id)}/${isActive ? "disable" : "activate"}`);
+        refresh();
+      } catch (e) {
+        info.textContent += ` [error: ${e.message}]`;
+      }
+    };
+    row.appendChild(info);
+    row.appendChild(btn);
+    root.appendChild(row);
+  }
+}
+function renderJobs(jobs) {
+  const root = document.getElementById("jobs");
+  root.replaceChildren();
+  if (!jobs.length) {
+    root.textContent = "no jobs yet";
+    return;
+  }
+  for (const j of jobs) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const text = document.createElement("span");
+    if (j.state === "running" || j.state === "pending") {
+      const spin = document.createElement("span");
+      spin.className = "spinner";
+      text.appendChild(spin);
+    }
+    const reason = j.failure_reason ? ` (${j.failure_reason})` : "";
+    text.appendChild(document.createTextNode(`${j.kind} — ${j.state}${reason}`));
+    row.appendChild(text);
+    root.appendChild(row);
+  }
+}
 async function refresh() {
   try {
     const { agents } = await get("/api/v1/agents");
     document.getElementById("agents").textContent =
       agents.map(a => `${a.name} (${a.kind})`).join(", ") || "none";
+    const { plugins } = await get("/api/v1/plugins");
+    renderPlugins(plugins);
     const { jobs } = await get("/api/v1/jobs");
-    document.getElementById("jobs").innerHTML = jobs.map(j => {
-      const running = j.state === "running" || j.state === "pending";
-      const spin = running ? '<span class="spinner"></span>' : "";
-      return `<div class="job">${spin}${j.kind} — ${j.state}` +
-        (j.failure_reason ? ` (${j.failure_reason})` : "") + `</div>`;
-    }).join("") || "no jobs yet";
+    renderJobs(jobs);
   } catch (e) {
     document.getElementById("jobs").textContent = "error: " + e.message;
   }
 }
 document.getElementById("launch").onclick = async () => {
   const { agents } = await get("/api/v1/agents");
-  await fetch("/api/v1/jobs", {
-    method: "POST",
-    headers: { ...headers, "Content-Type": "application/json" },
-    body: JSON.stringify({ kind: "delegate",
-      payload: { objective: "fake task from the static page" },
-      agent_id: agents[0] && agents[0].id }),
+  await post("/api/v1/jobs", {
+    kind: "delegate",
+    payload: { objective: "fake task from the static page" },
+    agent_id: agents[0] && agents[0].id,
   });
   refresh();
 };

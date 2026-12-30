@@ -9,3 +9,8 @@ tokio.workspace=true
 axum.workspace=true
 myrias-core={path="../myrias-core"}
 myrias-api={path="../myrias-api"}
+myrias-plugin-host={path="../myrias-plugin-host"}
+
+[dev-dependencies]
+serde_json.workspace=true
+tower.workspace=true

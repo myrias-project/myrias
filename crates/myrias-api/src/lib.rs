@@ -3,16 +3,18 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use myrias_core::Core;
+use myrias_plugin_host::{HostError, PluginHost};
 use serde::Deserialize;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AppState {
     pub core: Arc<Core>,
+    pub plugins: Arc<PluginHost>,
     pub api_token: Option<String>,
 }
 
@@ -23,14 +25,20 @@ fn err(status: StatusCode, code: &str, message: &str) -> impl IntoResponse {
     )
 }
 fn authorised(state: &AppState, headers: &HeaderMap) -> bool {
-    match &state.api_token {
-        None => true,
-        Some(token) => headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v == format!("Bearer {token}"))
-            .unwrap_or(false),
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    if let Some(token) = &state.api_token {
+        return bearer == Some(token.as_str());
     }
+    if state.core.has_api_token().unwrap_or(false) {
+        return match bearer {
+            Some(candidate) => state.core.verify_api_token(candidate).unwrap_or(false),
+            None => false,
+        };
+    }
+    true
 }
 macro_rules! auth {
     ($state:expr, $headers:expr) => {
@@ -156,6 +164,60 @@ async fn list_audit(State(s): State<AppState>, h: HeaderMap) -> axum::response::
         .into_response(),
     }
 }
+async fn list_plugins(State(s): State<AppState>, h: HeaderMap) -> axum::response::Response {
+    auth!(s, h);
+    Json(serde_json::json!({"plugins": s.plugins.list()})).into_response()
+}
+async fn activate_plugin(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    auth!(s, h);
+    match s.plugins.activate(&id) {
+        Ok(()) => {
+            let _ = s.core.audit("user", "", "plugin.activated", &id);
+            Json(serde_json::json!({"id": id, "state": "active"})).into_response()
+        }
+        Err(HostError::Refused(msg)) if msg.starts_with("unknown plugin ") => {
+            err(StatusCode::NOT_FOUND, "plugin_not_found", &msg).into_response()
+        }
+        Err(e) => {
+            let _ = s.core.audit("user", "", "plugin.activate_failed", &id);
+            err(
+                StatusCode::CONFLICT,
+                "plugin_activate_failed",
+                &e.to_string(),
+            )
+            .into_response()
+        }
+    }
+}
+async fn disable_plugin(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    auth!(s, h);
+    match s.plugins.disable(&id) {
+        Ok(()) => {
+            let _ = s.core.audit("user", "", "plugin.disabled", &id);
+            Json(serde_json::json!({"id": id, "state": "disabled"})).into_response()
+        }
+        Err(HostError::Refused(msg)) if msg.starts_with("unknown plugin ") => {
+            err(StatusCode::NOT_FOUND, "plugin_not_found", &msg).into_response()
+        }
+        Err(e) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "plugin_disable_failed",
+            &e.to_string(),
+        )
+        .into_response(),
+    }
+}
+async fn not_found() -> impl IntoResponse {
+    err(StatusCode::NOT_FOUND, "not_found", "route not found")
+}
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -165,7 +227,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/agents/{id}/memory", get(agent_memory))
         .route("/api/v1/jobs", get(list_jobs).post(create_job))
         .route("/api/v1/jobs/{id}", get(get_job))
+        .route("/api/v1/plugins", get(list_plugins))
+        .route("/api/v1/plugins/{id}/activate", post(activate_plugin))
+        .route("/api/v1/plugins/{id}/disable", post(disable_plugin))
         .route("/api/v1/audit", get(list_audit))
+        .fallback(not_found)
         .with_state(state)
 }
 
@@ -178,8 +244,10 @@ mod tests {
 
     fn app(token: Option<String>) -> Router {
         let core = Arc::new(Core::open_in_memory(None).unwrap());
+        let plugins = Arc::new(PluginHost::new());
         router(AppState {
             core,
+            plugins,
             api_token: token,
         })
     }
@@ -217,10 +285,162 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
     #[tokio::test]
+    async fn generated_api_token_is_stored_hashed_and_required() {
+        let core = Arc::new(Core::open_in_memory(None).unwrap());
+        let token = core.ensure_api_token().unwrap().expect("token generated");
+        assert!(core.ensure_api_token().unwrap().is_none());
+        let plugins = Arc::new(PluginHost::new());
+        let app = router(AppState {
+            core,
+            plugins,
+            api_token: None,
+        });
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/v1/agents").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/agents")
+                    .header("authorization", "Bearer wrong")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = app
+            .oneshot(
+                Request::get("/api/v1/agents")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    #[tokio::test]
+    async fn memory_route_is_scoped_to_agent() {
+        let core = Arc::new(Core::open_in_memory(None).unwrap());
+        let main = core.main_agent().unwrap();
+        let other = core
+            .create_agent("permanent", "Other", "other", "", "amber")
+            .unwrap();
+        core.add_memory(&main.id, "durable", "main secret", "user", "test", "C1")
+            .unwrap();
+        let plugins = Arc::new(PluginHost::new());
+        let app = router(AppState {
+            core,
+            plugins,
+            api_token: None,
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/v1/agents/{}/memory", other.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!body_text(resp).await.contains("main secret"));
+        let resp = app
+            .oneshot(
+                Request::get(format!("/api/v1/agents/{}/memory", main.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(body_text(resp).await.contains("main secret"));
+    }
+    #[tokio::test]
+    async fn unknown_route_returns_json_404() {
+        let resp = app(None)
+            .oneshot(Request::get("/does-not-exist").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(body_text(resp).await.contains("\"not_found\""));
+    }
+    #[tokio::test]
+    async fn plugins_routes_list_activate_and_disable() {
+        let core = Arc::new(Core::open_in_memory(None).unwrap());
+        let plugins = Arc::new(PluginHost::new());
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/echo-harness");
+        plugins.install(&dir).unwrap();
+        let app = router(AppState {
+            core: core.clone(),
+            plugins: plugins.clone(),
+            api_token: None,
+        });
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/v1/plugins").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = body_text(resp).await;
+        assert!(text.contains("echo-harness"));
+        assert!(text.contains("installed"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/plugins/echo-harness/activate")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(plugins.active_ids(), vec!["echo-harness".to_string()]);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/plugins/echo-harness/disable")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(plugins.active_ids().is_empty());
+
+        let resp = app
+            .oneshot(
+                Request::post("/api/v1/plugins/missing/activate")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(core
+            .list_audit(50)
+            .unwrap()
+            .iter()
+            .any(|e| e.action == "plugin.activated"));
+        assert!(core
+            .list_audit(50)
+            .unwrap()
+            .iter()
+            .any(|e| e.action == "plugin.disabled"));
+    }
+    #[tokio::test]
     async fn create_and_follow_echo_job_via_api() {
         let core = Arc::new(Core::open_in_memory(None).unwrap());
+        let plugins = Arc::new(PluginHost::new());
         let router = router(AppState {
             core: core.clone(),
+            plugins,
             api_token: None,
         });
         let resp = router

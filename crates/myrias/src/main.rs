@@ -1,6 +1,7 @@
 //! Myrias binary: wires core + API, runs the job loop (specs 02, 06, 07).
 use myrias_api::{router, AppState};
 use myrias_core::Core;
+use myrias_plugin_host::PluginHost;
 use std::sync::Arc;
 
 #[tokio::main]
@@ -38,9 +39,17 @@ async fn main() {
         }
     });
     let bind = std::env::var("MYRIAS_BIND").unwrap_or_else(|_| "127.0.0.1:8787".into());
+    let api_token = std::env::var("MYRIAS_API_TOKEN").ok();
+    if api_token.is_none() {
+        if let Ok(Some(generated)) = core.ensure_api_token() {
+            println!("Generated local API token (shown once): {generated}");
+        }
+    }
+    let plugins = Arc::new(PluginHost::new());
     let state = AppState {
         core,
-        api_token: std::env::var("MYRIAS_API_TOKEN").ok(),
+        plugins,
+        api_token,
     };
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
