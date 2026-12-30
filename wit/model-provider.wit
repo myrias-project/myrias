@@ -1,0 +1,40 @@
+package myrias:plugin@0.1.0;
+
+interface model-provider {
+    record capability-sheet {
+        family: string,
+        tool-calls: bool,
+        streaming: bool,
+        context-tokens: option<u64>,
+        cost-model: string,
+        confidentiality: string,
+    }
+
+    record message {
+        role: string,
+        content: string,
+    }
+
+    record completion-options {
+        model: option<string>,
+        max-tokens: option<u32>,
+        temperature: option<f32>,
+    }
+
+    record usage {
+        input-tokens: u32,
+        output-tokens: u32,
+    }
+
+    record completion-response {
+        content: string,
+        usage: usage,
+    }
+
+    capabilities: func() -> capability-sheet;
+    complete: func(messages: list<message>, options: completion-options) -> result<completion-response, string>;
+}
+
+world model-provider-plugin {
+    export model-provider;
+}

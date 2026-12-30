@@ -10,9 +10,10 @@ EX-PLUG-5 (WASM sandbox, capabilities one by one, no ambient authority),
 EX-ARCH-5 (Wasmtime + component model).
 
 ## Behaviour
-- WIT interfaces in `wit/` define `model-provider` v0 (`capabilities`,
-  `complete`) and the host imports a plugin may use. The WIT is the
-  contract; generated bindings are not hand-edited.
+- WIT interfaces in `wit/` (`package myrias:plugin@0.1.0`) define
+  `model-provider` v0 (`capabilities`, `complete`) and the host imports a
+  plugin may use. The WIT is the contract; generated bindings are not
+  hand-edited.
 - Wasmtime version pinned exactly in `Cargo.lock`; upgrades are deliberate
   commits that re-run the sandbox tests. Never `latest`.
 - Capabilities granted per manifest only: plugin data directory (preopened,
