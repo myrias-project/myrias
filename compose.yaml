@@ -15,6 +15,11 @@ services:
       # MYRIAS_API_TOKEN: set outside version control (recommended)
     volumes:
       - myrias-data:/data
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/myrias", "--healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     # Phase 0 budgets: core idle RAM < 256 MiB, image < 200 MiB.
     # mem_limit: 512m
 volumes:

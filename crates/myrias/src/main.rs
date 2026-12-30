@@ -2,14 +2,51 @@
 use myrias_api::{router, AppState};
 use myrias_core::Core;
 use myrias_plugin_host::PluginHost;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::sync::Arc;
+use std::time::Duration;
+
+fn run_healthcheck() -> i32 {
+    let bind = std::env::var("MYRIAS_BIND").unwrap_or_else(|_| "127.0.0.1:8787".into());
+    let port = bind.rsplit(':').next().unwrap_or("8787");
+    let addr = format!("127.0.0.1:{port}");
+    let Ok(sock_addr) = addr.parse() else {
+        return 1;
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2)) else {
+        return 1;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    if stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return 1;
+    }
+    let mut buf = [0u8; 256];
+    let Ok(n) = stream.read(&mut buf) else {
+        return 1;
+    };
+    let head = String::from_utf8_lossy(&buf[..n]);
+    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+        0
+    } else {
+        1
+    }
+}
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--healthcheck") {
+        std::process::exit(run_healthcheck());
+    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
             "myrias — self-hosted personal AI agent platform\n\n\
+            Options:\n  --healthcheck      probe local GET /health and exit 0 on HTTP 200\n\n\
             Environment:\n  MYRIAS_BIND        bind address (default 127.0.0.1:8787)\n  \
             MYRIAS_DATA_DIR    data directory (default ./data)\n  \
             MYRIAS_MASTER_KEY  master passphrase for secrets encryption\n  \

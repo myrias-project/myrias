@@ -12,5 +12,5 @@ VOLUME ["/data"]
 ENV MYRIAS_DATA_DIR=/data MYRIAS_BIND=0.0.0.0:8787
 EXPOSE 8787
 HEALTHCHECK --interval=10s --timeout=3s --retries=5 \
-  CMD /usr/local/bin/myrias --help >/dev/null 2>&1 || exit 1
+  CMD /usr/local/bin/myrias --healthcheck
 ENTRYPOINT ["/usr/local/bin/myrias"]
