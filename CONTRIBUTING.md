@@ -18,10 +18,9 @@ and the relevant file in [`specs/`](specs/).
 ## AI-generated contributions
 
 Contributions generated or substantially assisted by AI agents are welcome
-and **must be declared** (`Generated-by: <agent/model>` in the commit body
-or PR description) and **reviewed by a human or a second agent before
-merge** (EX-ARCH-6, EX-LIC-2). The submitter is responsible for the change
-exactly as if they had written it by hand.
+and must be **reviewed by a human or a second agent before merge**
+(EX-ARCH-6). The submitter is responsible for the change exactly as if they
+had written it by hand.
 
 ## Hard rules
 

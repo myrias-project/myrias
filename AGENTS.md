@@ -111,14 +111,29 @@ All four must pass before any commit is considered done. CI runs the same.
 - Backlog updated; report written in the format below.
 - Reviewed by a human or a second agent before merge (EX-ARCH-6).
 
+## Worktrees and branching
+
+- **Work in a dedicated `git worktree` and branch** for each task or stream of
+  work so multiple agents or humans can work in parallel without interfering
+  with each other or with the main checkout.
+- Before finishing, **verify the branch merges cleanly** into the target branch
+  (e.g. `main`): rebase or merge latest upstream changes, resolve conflicts
+  explicitly, and re-run all required checks on the resulting state.
+- Remove temporary worktrees cleanly once their branch is merged.
+
 ## Commit conventions
 
-- Conventional Commits: `feat(core): ...`, `fix(plugin-host): ...`,
-  `docs(specs): ...`, `test(core): ...`, `chore(ci): ...`.
-- Small, coherent commits. Spec commit before or with the code it specifies.
-- **AI-generated contributions must be declared** in the commit body or PR
-  description, e.g. `Generated-by: <agent/model>` (EX-LIC-2), and reviewed
-  before merge.
+- **Commit regularly** at each meaningful, working milestone (spec update,
+  failing test/red if useful, green implementation, refactor, backlog update)
+  so any step can be inspected or rolled back easily.
+- **Keep git history readable**: one coherent logical change per commit,
+  clear Conventional Commit subjects (`feat(core): ...`,
+  `fix(plugin-host): ...`, `docs(specs): ...`, `test(core): ...`,
+  `chore(ci): ...`), and short bodies explaining *why* when not obvious.
+- Avoid giant omnibus commits or bundling unrelated changes. Spec commit
+  before or with the code it specifies.
+- All contributions must be reviewed by a human or a second agent before
+  merge (EX-ARCH-6).
 
 ## Hard prohibitions
 
