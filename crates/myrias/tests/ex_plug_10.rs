@@ -56,10 +56,11 @@ fn copy_echo_harness_pkg() -> PathBuf {
 async fn ex_plug_10_fake_provider_and_harness_lifecycle() {
     let core = Arc::new(Core::open_in_memory(None).unwrap());
     let plugins = Arc::new(PluginHost::new());
+    let token = "test-only-ex-plug-10-token";
     let app = router(AppState {
         core: core.clone(),
         plugins: plugins.clone(),
-        api_token: None,
+        api_token: Some(token.into()),
     });
 
     let provider_dir = build_echo_provider_pkg();
@@ -78,6 +79,7 @@ async fn ex_plug_10_fake_provider_and_harness_lifecycle() {
             .clone()
             .oneshot(
                 Request::post(format!("/api/v1/plugins/{id}/activate"))
+                    .header("authorization", format!("Bearer {token}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -89,7 +91,12 @@ async fn ex_plug_10_fake_provider_and_harness_lifecycle() {
     // List via HTTP API confirms both active.
     let resp = app
         .clone()
-        .oneshot(Request::get("/api/v1/plugins").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::get("/api/v1/plugins")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -153,6 +160,7 @@ async fn ex_plug_10_fake_provider_and_harness_lifecycle() {
             .clone()
             .oneshot(
                 Request::post(format!("/api/v1/plugins/{id}/disable"))
+                    .header("authorization", format!("Bearer {token}"))
                     .body(Body::empty())
                     .unwrap(),
             )

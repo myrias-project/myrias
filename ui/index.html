@@ -31,7 +31,7 @@
 </section>
 <script>
 function authHeaders() {
-  const token = localStorage.getItem("myrias_token") || "";
+  const token = sessionStorage.getItem("myrias_token") || "";
   return token ? { "Authorization": "Bearer " + token } : {};
 }
 async function get(path) {
@@ -51,8 +51,8 @@ async function post(path, body) {
 }
 document.getElementById("token-save").onclick = () => {
   const v = document.getElementById("token-input").value.trim();
-  if (v) localStorage.setItem("myrias_token", v);
-  else localStorage.removeItem("myrias_token");
+  if (v) sessionStorage.setItem("myrias_token", v);
+  else sessionStorage.removeItem("myrias_token");
   refresh();
 };
 function renderPlugins(plugins) {

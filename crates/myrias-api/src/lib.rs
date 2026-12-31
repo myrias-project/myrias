@@ -47,20 +47,22 @@ fn err(status: StatusCode, code: &str, message: &str) -> impl IntoResponse {
     )
 }
 fn authorised(state: &AppState, headers: &HeaderMap) -> bool {
-    let bearer = headers
+    let Some(bearer) = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
     if let Some(token) = &state.api_token {
-        return bearer == Some(token.as_str());
+        return !token.trim().is_empty() && myrias_core::constant_time_token_eq(bearer, token);
     }
     if state.core.has_api_token().unwrap_or(false) {
-        return match bearer {
-            Some(candidate) => state.core.verify_api_token(candidate).unwrap_or(false),
-            None => false,
-        };
+        return state.core.verify_api_token(bearer).unwrap_or(false);
     }
-    true
+    // Fail-closed (spec 06, EX-SEC-2): never serve /api/v1 without a configured token.
+    false
 }
 macro_rules! auth {
     ($state:expr, $headers:expr) => {
@@ -340,6 +342,29 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
     #[tokio::test]
+    async fn api_fails_closed_without_any_token_configured() {
+        let resp = app(None)
+            .oneshot(Request::get("/api/v1/agents").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = app(None)
+            .oneshot(
+                Request::get("/api/v1/agents")
+                    .header("authorization", "Bearer arbitrary")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    #[test]
+    fn ui_does_not_use_local_storage() {
+        let html = include_str!("../../../ui/index.html");
+        assert!(!html.contains("localStorage"));
+    }
+    #[tokio::test]
     async fn generated_api_token_is_stored_hashed_and_required() {
         let core = Arc::new(Core::open_in_memory(None).unwrap());
         let token = core.ensure_api_token().unwrap().expect("token generated");
@@ -391,12 +416,13 @@ mod tests {
         let app = router(AppState {
             core,
             plugins,
-            api_token: None,
+            api_token: Some("test-token".into()),
         });
         let resp = app
             .clone()
             .oneshot(
                 Request::get(format!("/api/v1/agents/{}/memory", other.id))
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -407,6 +433,7 @@ mod tests {
         let resp = app
             .oneshot(
                 Request::get(format!("/api/v1/agents/{}/memory", main.id))
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -433,11 +460,16 @@ mod tests {
         let app = router(AppState {
             core: core.clone(),
             plugins: plugins.clone(),
-            api_token: None,
+            api_token: Some("test-token".into()),
         });
         let resp = app
             .clone()
-            .oneshot(Request::get("/api/v1/plugins").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/v1/plugins")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -449,6 +481,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::post("/api/v1/plugins/echo-harness/activate")
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -461,6 +494,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::post("/api/v1/plugins/echo-harness/disable")
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -472,6 +506,7 @@ mod tests {
         let resp = app
             .oneshot(
                 Request::post("/api/v1/plugins/missing/activate")
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -496,12 +531,13 @@ mod tests {
         let router = router(AppState {
             core: core.clone(),
             plugins,
-            api_token: None,
+            api_token: Some("test-token".into()),
         });
         let resp = router
             .clone()
             .oneshot(
                 Request::post("/api/v1/jobs")
+                    .header("authorization", "Bearer test-token")
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"kind":"echo","payload":{"hello":"world"}}"#))
                     .unwrap(),
@@ -516,6 +552,7 @@ mod tests {
         let resp = router
             .oneshot(
                 Request::get(format!("/api/v1/jobs/{id}"))
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -525,9 +562,10 @@ mod tests {
     }
     #[tokio::test]
     async fn errors_are_json_with_codes() {
-        let resp = app(None)
+        let resp = app(Some("test-token".into()))
             .oneshot(
                 Request::get("/api/v1/jobs/nope")
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -538,9 +576,10 @@ mod tests {
     }
     #[tokio::test]
     async fn malformed_json_returns_json_400() {
-        let resp = app(None)
+        let resp = app(Some("test-token".into()))
             .oneshot(
                 Request::post("/api/v1/jobs")
+                    .header("authorization", "Bearer test-token")
                     .header("content-type", "application/json")
                     .body(Body::from("{not-valid-json"))
                     .unwrap(),
@@ -553,9 +592,10 @@ mod tests {
     #[tokio::test]
     async fn oversized_body_returns_json_413() {
         let huge = "a".repeat(MAX_REQUEST_BODY_BYTES + 128);
-        let resp = app(None)
+        let resp = app(Some("test-token".into()))
             .oneshot(
                 Request::post("/api/v1/jobs")
+                    .header("authorization", "Bearer test-token")
                     .header("content-type", "application/json")
                     .body(Body::from(format!(
                         r#"{{"kind":"echo","payload":"{huge}"}}"#
@@ -587,7 +627,7 @@ mod tests {
         let app = router(AppState {
             core,
             plugins: Arc::new(PluginHost::new()),
-            api_token: None,
+            api_token: Some("test-token".into()),
         });
         let resp = app
             .clone()
@@ -596,6 +636,7 @@ mod tests {
                     "/api/v1/agents/{}/memory?limit=2&offset=1",
                     main.id
                 ))
+                .header("authorization", "Bearer test-token")
                 .body(Body::empty())
                 .unwrap(),
             )
@@ -610,6 +651,7 @@ mod tests {
         let resp = app
             .oneshot(
                 Request::get("/api/v1/audit?limit=3&offset=1")
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )

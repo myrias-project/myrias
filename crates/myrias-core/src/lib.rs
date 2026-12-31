@@ -477,12 +477,20 @@ impl Core {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    // ---- Local API bearer token (spec 06) ----
-    fn hash_token(token: &str) -> String {
+    // ---- Local API bearer token (spec 06, EX-SEC-2) ----
+    fn hash_token_bytes(token: &str) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(token.as_bytes());
-        format!("{:x}", hasher.finalize())
+        hasher.finalize().into()
+    }
+    fn hash_token(token: &str) -> String {
+        let digest = Self::hash_token_bytes(token);
+        let mut out = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
     }
     /// Generate and store a hashed local bearer token once (spec 06).
     /// Returns `Ok(Some(plaintext))` only on first creation, `Ok(None)` thereafter.
@@ -513,16 +521,31 @@ impl Core {
         Ok(count > 0)
     }
     pub fn verify_api_token(&self, candidate: &str) -> Result<bool> {
+        use subtle::{Choice, ConstantTimeEq};
         let digest = Self::hash_token(candidate);
-        let conn = self.conn.lock().unwrap();
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM api_tokens WHERE token_hash=?1",
-            params![digest],
-            |r| r.get(0),
-        )?;
-        Ok(count > 0)
+        let stored: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT token_hash FROM api_tokens")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut matched = Choice::from(0u8);
+        for hash in stored {
+            matched |= digest.as_bytes().ct_eq(hash.as_bytes());
+        }
+        Ok(bool::from(matched))
     }
+}
 
+/// Compare two bearer tokens in constant time by comparing their SHA-256 digests (spec 06, EX-SEC-2).
+pub fn constant_time_token_eq(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    let ha = Core::hash_token_bytes(a);
+    let hb = Core::hash_token_bytes(b);
+    bool::from(ha.ct_eq(&hb))
+}
+
+impl Core {
     // ---- Jobs and delegation (spec 02) ----
     pub fn enqueue_job(
         &self,
