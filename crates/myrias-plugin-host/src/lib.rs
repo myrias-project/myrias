@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use wasm::{WasmHost, DEFAULT_WASM_FUEL_LIMIT, DEFAULT_WASM_MEMORY_BYTES};
+use wasm::{
+    WasmHost, DEFAULT_MAX_WASM_BYTES, DEFAULT_WASM_COMPILE_TIMEOUT, DEFAULT_WASM_FUEL_LIMIT,
+    DEFAULT_WASM_MEMORY_BYTES,
+};
 use wasmtime::component::Component;
 
 #[derive(Debug, thiserror::Error)]
@@ -113,6 +116,8 @@ pub struct PluginHost {
     pub max_output_bytes: usize,
     pub wasm_memory_bytes: usize,
     pub wasm_fuel_limit: u64,
+    pub max_wasm_bytes: u64,
+    pub wasm_compile_timeout: Duration,
 }
 
 impl Drop for PluginHost {
@@ -252,6 +257,8 @@ impl PluginHost {
             max_output_bytes: 1024 * 1024,
             wasm_memory_bytes: DEFAULT_WASM_MEMORY_BYTES,
             wasm_fuel_limit: DEFAULT_WASM_FUEL_LIMIT,
+            max_wasm_bytes: DEFAULT_MAX_WASM_BYTES,
+            wasm_compile_timeout: DEFAULT_WASM_COMPILE_TIMEOUT,
         }
     }
     /// Create a plugin host storing installed plugins under `plugins_root` without SQLite persistence.
@@ -267,6 +274,8 @@ impl PluginHost {
             max_output_bytes: 1024 * 1024,
             wasm_memory_bytes: DEFAULT_WASM_MEMORY_BYTES,
             wasm_fuel_limit: DEFAULT_WASM_FUEL_LIMIT,
+            max_wasm_bytes: DEFAULT_MAX_WASM_BYTES,
+            wasm_compile_timeout: DEFAULT_WASM_COMPILE_TIMEOUT,
         })
     }
     /// Open a persisted plugin host under `plugins_root` and reload entries from `store` (spec 03).
@@ -282,6 +291,8 @@ impl PluginHost {
             max_output_bytes: 1024 * 1024,
             wasm_memory_bytes: DEFAULT_WASM_MEMORY_BYTES,
             wasm_fuel_limit: DEFAULT_WASM_FUEL_LIMIT,
+            max_wasm_bytes: DEFAULT_MAX_WASM_BYTES,
+            wasm_compile_timeout: DEFAULT_WASM_COMPILE_TIMEOUT,
         };
         let records = store.load_all()?;
         for rec in records {
@@ -483,8 +494,11 @@ impl PluginHost {
                 host.load_and_verify(
                     &artefact,
                     &data_dir,
+                    &p.manifest.permissions,
                     self.wasm_memory_bytes,
                     self.wasm_fuel_limit,
+                    self.max_wasm_bytes,
+                    self.wasm_compile_timeout,
                 )
             }) {
                 Ok(c) => c,
@@ -606,10 +620,12 @@ impl PluginHost {
                 host.call(
                     component,
                     &data_dir,
+                    &p.manifest.permissions,
                     self.wasm_memory_bytes,
                     self.wasm_fuel_limit,
                     method,
                     &params,
+                    false,
                 )
             })?;
             let serialized = value.to_string();
@@ -664,6 +680,36 @@ impl PluginHost {
                 Err(HostError::Timeout)
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn call_with_network_for_test(
+        &self,
+        id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let plugins = self.plugins.lock().unwrap();
+        let p = plugins
+            .get(id)
+            .ok_or_else(|| HostError::Refused(format!("unknown plugin {id}")))?;
+        let component = p
+            .wasm_component
+            .as_ref()
+            .ok_or_else(|| HostError::Refused(format!("plugin {id} has no WASM instance")))?;
+        let data_dir = p.dir.join("data");
+        self.ensure_wasm_host(|host| {
+            host.call(
+                component,
+                &data_dir,
+                &p.manifest.permissions,
+                self.wasm_memory_bytes,
+                self.wasm_fuel_limit,
+                method,
+                &params,
+                true,
+            )
+        })
     }
 }
 
@@ -854,19 +900,162 @@ mod tests {
 
     #[test]
     fn wasm_guest_has_no_network_by_default() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acc_clone = accepted.clone();
+        let stop_clone = stop.clone();
+        let server = std::thread::spawn(move || {
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((_stream, _)) => {
+                        acc_clone.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
         let dir = build_wasm_fixture("test-hostile-wasm", "test_hostile_wasm.wasm", "net");
         let host = PluginHost::new();
         let id = host.install(&dir).unwrap();
+        host.activate(&id).unwrap();
+        let payload = serde_json::json!({
+            "messages": [{"role": "user", "content": format!("__net_escape__:{addr}")}]
+        });
+
+        // Default sandboxed call must NOT reach the live local TCP listener.
+        let err = host
+            .call(&id, "complete", payload.clone(), &HashMap::new())
+            .unwrap_err();
+        assert!(err.to_string().contains("net_denied"), "got: {err}");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            accepted.load(Ordering::Relaxed),
+            0,
+            "sandboxed WASM plugin reached local listener"
+        );
+
+        // Control check (non-vacuous): with network explicitly enabled in test helper,
+        // the exact same call DOES connect to the listener.
+        let control = host
+            .call_with_network_for_test(&id, "complete", payload)
+            .expect("control call with network enabled should connect");
+        assert_eq!(control["content"], "ESCAPED:network");
+        let wait_deadline = Instant::now() + Duration::from_millis(500);
+        while accepted.load(Ordering::Relaxed) == 0 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            accepted.load(Ordering::Relaxed) >= 1,
+            "control check did not hit listener"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        host.uninstall(&id, false).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn wasm_data_dir_granted_only_when_declared_in_manifest() {
+        // Empty directories = [] => write inside data dir must be denied.
+        let dir_empty =
+            build_wasm_fixture("test-hostile-wasm", "test_hostile_wasm.wasm", "dir-empty");
+        let host = PluginHost::new();
+        let id = host.install(&dir_empty).unwrap();
         host.activate(&id).unwrap();
         let err = host
             .call(
                 &id,
                 "complete",
-                serde_json::json!({"messages": [{"role": "user", "content": "__net_escape__"}]}),
+                serde_json::json!({"messages": [{"role": "user", "content": "__data_write__"}]}),
                 &HashMap::new(),
             )
             .unwrap_err();
-        assert!(err.to_string().contains("net_denied"), "got: {err}");
+        assert!(err.to_string().contains("data_write_denied"), "got: {err}");
+        host.uninstall(&id, false).unwrap();
+        std::fs::remove_dir_all(&dir_empty).ok();
+
+        // directories = ["data"] => write inside data dir succeeds, escape still denied.
+        let dir_data =
+            build_wasm_fixture("test-hostile-wasm", "test_hostile_wasm.wasm", "dir-data");
+        let toml = std::fs::read_to_string(dir_data.join("plugin.toml"))
+            .unwrap()
+            .replace("directories = []", "directories = [\"data\"]");
+        std::fs::write(dir_data.join("plugin.toml"), toml).unwrap();
+        let id = host.install(&dir_data).unwrap();
+        host.activate(&id).unwrap();
+        let ok = host
+            .call(
+                &id,
+                "complete",
+                serde_json::json!({"messages": [{"role": "user", "content": "__data_write__"}]}),
+                &HashMap::new(),
+            )
+            .unwrap();
+        assert_eq!(ok["content"], "DATA_WRITE_OK");
+        let err = host
+            .call(
+                &id,
+                "complete",
+                serde_json::json!({"messages": [{"role": "user", "content": "__fs_escape__"}]}),
+                &HashMap::new(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("fs_denied"), "got: {err}");
+        host.uninstall(&id, false).unwrap();
+        std::fs::remove_dir_all(&dir_data).ok();
+    }
+
+    #[test]
+    fn wasm_unsupported_manifest_permissions_refused() {
+        for (needle, replacement) in [
+            (
+                "network_domains = []",
+                "network_domains = [\"example.com\"]",
+            ),
+            ("secrets = []", "secrets = [\"api_key\"]"),
+            ("tools = []", "tools = [\"read_note\"]"),
+        ] {
+            let dir = build_wasm_fixture("echo-provider", "echo_provider.wasm", "unsupp-perm");
+            let toml = std::fs::read_to_string(dir.join("plugin.toml"))
+                .unwrap()
+                .replace(needle, replacement);
+            std::fs::write(dir.join("plugin.toml"), toml).unwrap();
+            let host = PluginHost::new();
+            let id = host.install(&dir).unwrap();
+            let err = host.activate(&id).unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported_wasm_permission"),
+                "for {replacement}, got: {err}"
+            );
+            assert_eq!(host.state(&id), Some(PluginState::Installed));
+            host.uninstall(&id, false).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn wasm_oversized_artefact_refused() {
+        let dir = build_wasm_fixture("echo-provider", "echo_provider.wasm", "oversize");
+        let mut host = PluginHost::new();
+        host.max_wasm_bytes = 1024;
+        let id = host.install(&dir).unwrap();
+        let err = host.activate(&id).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum size"),
+            "got: {err}"
+        );
+        assert_eq!(host.state(&id), Some(PluginState::Installed));
         host.uninstall(&id, false).unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }

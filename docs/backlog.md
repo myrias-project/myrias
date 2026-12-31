@@ -59,10 +59,14 @@ Status: `todo` · `doing` · `done` · `blocked: <reason>`.
 - [x] **T0.5.1** WIT v0 for `model-provider` in `wit/model-provider.wit`
   (`myrias:plugin@0.1.0`). Spec: 05.
 - [x] **T0.5.2** Wasmtime component host (`wasmtime =52.0.1`,
-  `wasmtime-wasi =52.0.1`): capabilities per manifest, memory/fuel limits,
-  typed trap errors. Spec: 05.
+  `wasmtime-wasi =52.0.1`): manifest `directories` enforced in both
+  directions, unsupported WASM permissions (`network_domains`/`secrets`/
+  `tools`) explicitly refused at activation, binary size & compile-time
+  caps, memory/fuel limits, typed trap errors (C5). Spec: 05.
 - [x] **T0.5.3** `plugins/echo-provider` Rust component + hostile sandbox
-  fixtures and tests (filesystem, network, infinite loop, wrong WIT). Spec: 05.
+  fixtures and tests (filesystem, live local TCP listener with control
+  check, `data/` permission gate, oversized artefact, infinite loop,
+  wrong WIT, C5). Spec: 05.
 - [x] **T0.5.4** `plugins/echo-provider-py` subprocess provider proving
   language agnosticism. Spec: 05.
 - [x] **T0.5.5** EX-PLUG-10 end-to-end integration test in CI
