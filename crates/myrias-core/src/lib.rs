@@ -776,6 +776,28 @@ impl Core {
         }
         self.audit("system", "", &format!("job.{state}"), id)
     }
+    /// Transition a job only if it is currently `running` (never overwrite cancellation).
+    fn set_job_state_if_running(
+        &self,
+        id: &str,
+        state: &str,
+        reason: Option<&str>,
+        result: Option<&str>,
+    ) -> Result<bool> {
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE jobs SET state=?1,failure_reason=?2,result_json=COALESCE(?3,result_json),finished_at=?4 WHERE id=?5 AND state='running'",
+                params![state, reason, result, now(), id],
+            )?
+        };
+        if changed > 0 {
+            self.audit("system", "", &format!("job.{state}"), id)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
     /// Restart recovery (spec 02): idempotent kinds requeue, others fail.
     pub fn recover_jobs(&self) -> Result<()> {
         let running: Vec<Job> = self
@@ -792,8 +814,24 @@ impl Core {
         }
         Ok(())
     }
+    /// Cancel a pending or running job and cascade to active descendants (spec 02).
+    /// Refuses to overwrite a job that is already in a terminal state.
     pub fn cancel_job(&self, id: &str) -> Result<()> {
-        self.set_job_state(id, "cancelled", Some("cancelled_by_user"), None)?;
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE jobs SET state='cancelled',failure_reason='cancelled_by_user',finished_at=?1 WHERE id=?2 AND state IN ('pending','running')",
+                params![now(), id],
+            )?
+        };
+        if changed == 0 {
+            let existing = self.get_job(id)?;
+            return Err(CoreError::Refused(format!(
+                "cannot cancel job {id} in state {}",
+                existing.state
+            )));
+        }
+        self.audit("system", "", "job.cancelled", id)?;
         // Cascade to descendants (spec 02).
         let children: Vec<Job> = self
             .list_jobs(10000)?
@@ -804,7 +842,7 @@ impl Core {
             })
             .collect();
         for child in children {
-            self.cancel_job(&child.id)?;
+            let _ = self.cancel_job(&child.id);
         }
         Ok(())
     }
@@ -936,7 +974,12 @@ impl Core {
             hook(self);
         }
         if Self::deadline_exceeded(&self.current_deadline(&job.id)) {
-            self.set_job_state(&job.id, "cancelled", Some("deadline_exceeded"), None)?;
+            let _ = self.set_job_state_if_running(
+                &job.id,
+                "cancelled",
+                Some("deadline_exceeded"),
+                None,
+            )?;
             return Ok(true);
         }
         let outcome: Result<String> = match job.kind.as_str() {
@@ -945,12 +988,22 @@ impl Core {
             other => Err(CoreError::Refused(format!("unknown job kind {other}"))),
         };
         if Self::deadline_exceeded(&self.current_deadline(&job.id)) {
-            self.set_job_state(&job.id, "cancelled", Some("deadline_exceeded"), None)?;
+            let _ = self.set_job_state_if_running(
+                &job.id,
+                "cancelled",
+                Some("deadline_exceeded"),
+                None,
+            )?;
             return Ok(true);
         }
         match outcome {
-            Ok(result) => self.set_job_state(&job.id, "done", None, Some(&result))?,
-            Err(e) => self.set_job_state(&job.id, "failed", Some(&e.to_string()), None)?,
+            Ok(result) => {
+                let _ = self.set_job_state_if_running(&job.id, "done", None, Some(&result))?;
+            }
+            Err(e) => {
+                let _ =
+                    self.set_job_state_if_running(&job.id, "failed", Some(&e.to_string()), None)?;
+            }
         }
         Ok(true)
     }
@@ -1825,5 +1878,30 @@ mod tests {
             .failure_reason
             .unwrap_or_default()
             .contains("confidentiality_exceeded"));
+    }
+    #[test]
+    fn cancel_finished_job_is_refused_and_preserves_state() {
+        let c = core();
+        let job = c.enqueue_job("echo", "{}", None, None).unwrap();
+        assert!(c.run_next_job().unwrap());
+        assert_eq!(c.get_job(&job.id).unwrap().state, "done");
+        assert!(c.cancel_job(&job.id).is_err());
+        let after = c.get_job(&job.id).unwrap();
+        assert_eq!(after.state, "done");
+        assert!(after.failure_reason.is_none());
+    }
+    #[test]
+    fn cancel_during_execution_is_not_overwritten_on_completion() {
+        let c = core();
+        let job = c.enqueue_job("echo", "{}", None, None).unwrap();
+        let job_id = job.id.clone();
+        assert!(c
+            .run_next_job_with_hook(|core| {
+                core.cancel_job(&job_id).unwrap();
+            })
+            .unwrap());
+        let after = c.get_job(&job.id).unwrap();
+        assert_eq!(after.state, "cancelled");
+        assert_eq!(after.failure_reason.as_deref(), Some("cancelled_by_user"));
     }
 }

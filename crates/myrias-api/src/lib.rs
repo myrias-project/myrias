@@ -50,6 +50,14 @@ fn err(status: StatusCode, code: &str, message: &str) -> impl IntoResponse {
         Json(serde_json::json!({"error":{"code":code,"message":message}})),
     )
 }
+fn internal_err(context: &str, detail: impl std::fmt::Display) -> impl IntoResponse {
+    eprintln!("internal error ({context}): {detail}");
+    err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "internal server error",
+    )
+}
 fn authorised(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(bearer) = headers
         .get("authorization")
@@ -92,32 +100,33 @@ async fn list_agents(State(s): State<AppState>, h: HeaderMap) -> axum::response:
     auth!(s, h);
     match s.core.list_agents() {
         Ok(a) => Json(serde_json::json!({"agents": a})).into_response(),
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("list_agents", e).into_response(),
     }
 }
 async fn agent_memory(
     State(s): State<AppState>,
     h: HeaderMap,
     Path(id): Path<String>,
-    Query(page): Query<PageParams>,
+    page: Result<Query<PageParams>, axum::extract::rejection::QueryRejection>,
 ) -> axum::response::Response {
     auth!(s, h);
+    let Query(page) = match page {
+        Ok(q) => q,
+        Err(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+                "invalid query parameters",
+            )
+            .into_response();
+        }
+    };
     let (limit, offset) = page.resolved();
     match s.core.list_memory_paged(&id, limit, offset) {
         Ok(m) => {
             Json(serde_json::json!({"memory": m, "limit": limit, "offset": offset})).into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("agent_memory", e).into_response(),
     }
 }
 #[derive(Deserialize)]
@@ -175,12 +184,7 @@ async fn create_job(
         None,
     ) {
         Ok(job) => (StatusCode::CREATED, Json(serde_json::json!({"job": job}))).into_response(),
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("create_job", e).into_response(),
     }
 }
 async fn get_job(
@@ -198,31 +202,32 @@ async fn list_jobs(State(s): State<AppState>, h: HeaderMap) -> axum::response::R
     auth!(s, h);
     match s.core.list_jobs(100) {
         Ok(j) => Json(serde_json::json!({"jobs": j})).into_response(),
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("list_jobs", e).into_response(),
     }
 }
 async fn list_audit(
     State(s): State<AppState>,
     h: HeaderMap,
-    Query(page): Query<PageParams>,
+    page: Result<Query<PageParams>, axum::extract::rejection::QueryRejection>,
 ) -> axum::response::Response {
     auth!(s, h);
+    let Query(page) = match page {
+        Ok(q) => q,
+        Err(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+                "invalid query parameters",
+            )
+            .into_response();
+        }
+    };
     let (limit, offset) = page.resolved();
     match s.core.list_audit_paged(limit, offset) {
         Ok(a) => {
             Json(serde_json::json!({"audit": a, "limit": limit, "offset": offset})).into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("list_audit", e).into_response(),
     }
 }
 /// Adapter persisting `PluginHost` state and lifecycle audit events into `Core` SQLite (spec 03).
@@ -367,12 +372,7 @@ async fn install_plugin(
         Err(HostError::Io(e)) => {
             err(StatusCode::BAD_REQUEST, "plugin_install_io", &e.to_string()).into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "plugin_install_failed",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("install_plugin", e).into_response(),
     }
 }
 
@@ -460,12 +460,7 @@ async fn uninstall_plugin(
         Err(HostError::Refused(msg)) if msg.starts_with("unknown plugin ") => {
             err(StatusCode::NOT_FOUND, "plugin_not_found", &msg).into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "plugin_uninstall_failed",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("uninstall_plugin", e).into_response(),
     }
 }
 
@@ -518,16 +513,18 @@ async fn disable_plugin(
         Err(HostError::Refused(msg)) if msg.starts_with("unknown plugin ") => {
             err(StatusCode::NOT_FOUND, "plugin_not_found", &msg).into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "plugin_disable_failed",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("disable_plugin", e).into_response(),
     }
 }
 async fn not_found() -> impl IntoResponse {
     err(StatusCode::NOT_FOUND, "not_found", "route not found")
+}
+async fn method_not_allowed() -> impl IntoResponse {
+    err(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "method not allowed",
+    )
 }
 
 pub fn router(state: AppState) -> Router {
@@ -545,6 +542,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/plugins/{id}/call", post(call_plugin))
         .route("/api/v1/plugins/{id}/uninstall", post(uninstall_plugin))
         .route("/api/v1/audit", get(list_audit))
+        .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
         .with_state(state)
 }
@@ -706,6 +704,42 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert!(body_text(resp).await.contains("\"not_found\""));
+    }
+    #[tokio::test]
+    async fn method_not_allowed_returns_json_405() {
+        let resp = app(Some("test-token".into()))
+            .oneshot(
+                Request::delete("/api/v1/agents")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(body_text(resp).await.contains("\"method_not_allowed\""));
+    }
+    #[tokio::test]
+    async fn invalid_query_params_returns_json_400() {
+        let resp = app(Some("test-token".into()))
+            .oneshot(
+                Request::get("/api/v1/audit?limit=not-a-number")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(resp).await.contains("\"invalid_query\""));
+    }
+    #[tokio::test]
+    async fn internal_error_never_leaks_details() {
+        let resp = internal_err("test", "sqlite path /secret/leak.db failed").into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let text = body_text(resp).await;
+        assert!(!text.contains("/secret/leak.db"));
+        assert!(text.contains("internal server error"));
     }
     #[tokio::test]
     async fn plugins_routes_list_activate_and_disable() {

@@ -54,7 +54,10 @@ Status: `todo` · `doing` · `done` · `blocked: <reason>`.
 - [x] **T0.4.2** Lifecycle install/activate/disable/uninstall + registry +
   audit. Spec: 03.
 - [x] **T0.4.3** JSON-RPC stdio host: env cleaning, secret injection,
-  timeout, output caps, crash handling. Spec: 04.
+  timeout, continuous stderr drain (64 KiB ring buffer), pre-allocation
+  bounded stdout cap, Unix `setrlimit` CPU/memory caps, concurrent disable,
+  crash handling (C6). Filesystem and network egress remain unconfined in
+  Phase 0 subprocess host (documented in spec 04). Spec: 04.
 - [x] **T0.4.4** `plugins/echo-harness` Python reference plugin + tests.
   Spec: 03, 04.
 

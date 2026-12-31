@@ -15,14 +15,15 @@
 
 ---
 
-> **Status: Phase 0 vertical slice (audit remediation in progress).** The
-> Rust core (agents, scoped SQLite/FTS5 memory, `age` secrets, append-only
-> audit log, job queue and delegation), subprocess and Wasmtime WASM plugin
-> hosts with SQLite-persisted plugin registry, fail-closed HTTP API, minimal
-> static UI, and automated Phase 0 exit criteria (`EX-PLUG-10` end-to-end
-> with auth, real install, and restart) are implemented and tested. Exit
-> criteria tested in CI does **not** yet mean a user-ready product: NAS
-> acceptance measurement (Step 0.7) and the Phase 1 usable MVP come next.
+> **Status: Phase 0 vertical slice (audit fixes C1–C8 applied).** The Rust
+> core (agents, scoped SQLite/FTS5 memory, `age` secrets, append-only audit
+> log, job queue with guarded cancellation and delegation bounds), hardened
+> subprocess and Wasmtime WASM plugin hosts with SQLite-persisted plugin
+> registry, fail-closed HTTP API, minimal static UI, and automated Phase 0
+> exit criteria (`EX-PLUG-10` end-to-end with auth, real install, and
+> restart) are implemented and tested. Exit criteria tested in CI does
+> **not** yet mean a user-ready product: NAS acceptance measurement
+> (Step 0.7) and the Phase 1 usable MVP come next.
 
 ## What is Myrias?
 

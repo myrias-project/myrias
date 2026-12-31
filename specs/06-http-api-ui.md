@@ -55,7 +55,12 @@ EX-SEC-2 (fail-closed local authentication).
   `localStorage`.
 
 ## Edge cases and errors
-- Oversized body → `413`; malformed JSON → `400` with code.
+- Oversized body → `413`; malformed JSON → `400` (`bad_json`); invalid
+  query parameters → `400` (`invalid_query`); unsupported HTTP method →
+  `405` (`method_not_allowed`), all as coded JSON.
+- Internal errors (`500`) log details server-side and return only the
+  generic message `"internal server error"` — never `e.to_string()`, stack
+  traces, or secrets.
 - Unknown route → `404` JSON, not HTML.
 - Job creation for a disabled agent → `409` with reason.
 - Unwritable data directory / read-only database when generating the

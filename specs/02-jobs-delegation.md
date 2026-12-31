@@ -27,6 +27,11 @@ EX-AGENT-5 (bounded delegation), EX-AGENT-6 (typed messages).
   Deadlines are validated as RFC 3339 on enqueue and checked **before**
   execution, **during** execution (inside delegation steps), and
   immediately **before** committing completion.
+- Cancelling a job (`cancel_job`) only transitions jobs in `pending` or
+  `running` state; attempting to cancel a finished (`done`, `failed`, or
+  `cancelled`) job is refused without overwriting its state. Completing a
+  running job checks `WHERE state = 'running'` so a concurrent cancellation
+  during execution is never overwritten.
 - Budgets (`budget_json`): malformed JSON or invalid/negative numeric
   fields are **refused** (never treated as "not exceeded"). Call usage
   (`used_calls`) is actually debited when a job runs and propagated up the
