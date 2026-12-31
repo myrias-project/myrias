@@ -28,6 +28,7 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 age = "0.11"
+libc = "0.2.192"
 toml = "0.9"
 sha2 = "0.10"
 subtle = "2.6.1"

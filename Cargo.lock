@@ -1483,6 +1483,7 @@ dependencies = [
 name = "myrias-plugin-host"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "myrias-plugin-sdk",
  "serde",
  "serde_json",
