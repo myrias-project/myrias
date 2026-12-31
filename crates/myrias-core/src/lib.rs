@@ -699,8 +699,13 @@ impl Core {
         budget_json: Option<&str>,
         deadline_at: Option<&str>,
     ) -> Result<Job> {
-        let id = new_id();
         let budget = budget_json.unwrap_or("{}");
+        Self::parse_budget(budget)?;
+        if let Some(ts) = deadline_at {
+            chrono::DateTime::parse_from_rfc3339(ts)
+                .map_err(|e| CoreError::Invalid(format!("invalid deadline_at: {e}")))?;
+        }
+        let id = new_id();
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
@@ -811,10 +816,29 @@ impl Core {
         }
         false
     }
-    fn budget_exceeded(budget_json: &str) -> bool {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(budget_json) else {
-            return false;
-        };
+    fn parse_budget(budget_json: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let v: serde_json::Value = serde_json::from_str(budget_json)
+            .map_err(|e| CoreError::Invalid(format!("invalid_budget: {e}")))?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| CoreError::Invalid("invalid_budget: expected JSON object".into()))?;
+        for field in [
+            "max_calls",
+            "used_calls",
+            "max_cost_cents",
+            "used_cost_cents",
+        ] {
+            if let Some(val) = obj.get(field) {
+                if val.as_u64().is_none() {
+                    return Err(CoreError::Invalid(format!(
+                        "invalid_budget: {field} must be a non-negative integer"
+                    )));
+                }
+            }
+        }
+        Ok(obj.clone())
+    }
+    fn budget_map_exceeded(v: &serde_json::Map<String, serde_json::Value>) -> bool {
         let used_calls = v.get("used_calls").and_then(|x| x.as_u64()).unwrap_or(0);
         if let Some(max_calls) = v.get("max_calls").and_then(|x| x.as_u64()) {
             if used_calls >= max_calls {
@@ -832,9 +856,48 @@ impl Core {
         }
         false
     }
+    /// Validate budgets on `job` and its ancestor chain, then debit `used_calls` by 1 (EX-AGENT-5).
+    fn check_and_debit_budget(&self, job: &Job) -> Result<()> {
+        let mut chain: Vec<(String, serde_json::Map<String, serde_json::Value>)> = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut cur = Some(job.clone());
+        while let Some(j) = cur {
+            if !visited.insert(j.id.clone()) {
+                return Err(CoreError::Refused("delegation_loop_detected".into()));
+            }
+            let map = Self::parse_budget(&j.budget_json)?;
+            if Self::budget_map_exceeded(&map) {
+                return Err(CoreError::Refused("budget_exceeded".into()));
+            }
+            let parent_id = j.parent_job_id.clone();
+            chain.push((j.id, map));
+            cur = parent_id.and_then(|pid| self.get_job(&pid).ok());
+        }
+        let conn = self.conn.lock().unwrap();
+        for (id, mut map) in chain {
+            let used = map.get("used_calls").and_then(|x| x.as_u64()).unwrap_or(0);
+            map.insert("used_calls".to_string(), serde_json::json!(used + 1));
+            let updated = serde_json::Value::Object(map).to_string();
+            conn.execute(
+                "UPDATE jobs SET budget_json=?1 WHERE id=?2",
+                params![updated, id],
+            )?;
+        }
+        Ok(())
+    }
+    fn current_deadline(&self, job_id: &str) -> Option<String> {
+        self.get_job(job_id).ok().and_then(|j| j.deadline_at)
+    }
     /// Run one pending job synchronously. Returns true if a job ran.
     /// The binary wraps this in a Tokio loop; tests call it directly.
     pub fn run_next_job(&self) -> Result<bool> {
+        self.run_next_job_inner::<fn(&Self)>(None)
+    }
+    #[cfg(test)]
+    pub(crate) fn run_next_job_with_hook<F: FnOnce(&Self)>(&self, hook: F) -> Result<bool> {
+        self.run_next_job_inner(Some(hook))
+    }
+    fn run_next_job_inner<F: FnOnce(&Self)>(&self, mid_run_hook: Option<F>) -> Result<bool> {
         let job = match self
             .list_jobs(10000)?
             .into_iter()
@@ -848,13 +911,18 @@ impl Core {
             self.set_job_state(&job.id, "cancelled", Some("deadline_exceeded"), None)?;
             return Ok(true);
         }
-        if Self::budget_exceeded(&job.budget_json) {
-            self.set_job_state(
-                &job.id,
-                "failed",
-                Some("budget_exceeded"),
-                Some(r#"{"status":"partial","reason":"budget_exceeded"}"#),
-            )?;
+        if let Err(e) = self.check_and_debit_budget(&job) {
+            let reason = e.to_string();
+            if reason.contains("budget_exceeded") {
+                self.set_job_state(
+                    &job.id,
+                    "failed",
+                    Some("budget_exceeded"),
+                    Some(r#"{"status":"partial","reason":"budget_exceeded"}"#),
+                )?;
+            } else {
+                self.set_job_state(&job.id, "failed", Some(&reason), None)?;
+            }
             return Ok(true);
         }
         {
@@ -864,11 +932,22 @@ impl Core {
                 params![now(), job.id],
             )?;
         }
+        if let Some(hook) = mid_run_hook {
+            hook(self);
+        }
+        if Self::deadline_exceeded(&self.current_deadline(&job.id)) {
+            self.set_job_state(&job.id, "cancelled", Some("deadline_exceeded"), None)?;
+            return Ok(true);
+        }
         let outcome: Result<String> = match job.kind.as_str() {
             "echo" => Ok(serde_json::json!({"status":"done","echo": job.payload_json}).to_string()),
             "delegate" => self.run_delegate(&job),
             other => Err(CoreError::Refused(format!("unknown job kind {other}"))),
         };
+        if Self::deadline_exceeded(&self.current_deadline(&job.id)) {
+            self.set_job_state(&job.id, "cancelled", Some("deadline_exceeded"), None)?;
+            return Ok(true);
+        }
         match outcome {
             Ok(result) => self.set_job_state(&job.id, "done", None, Some(&result))?,
             Err(e) => self.set_job_state(&job.id, "failed", Some(&e.to_string()), None)?,
@@ -931,6 +1010,27 @@ impl Core {
             .get("memory_fate")
             .and_then(|v| v.as_str())
             .unwrap_or("erase");
+        if !matches!(memory_fate, "erase" | "promote_to_creator" | "archive") {
+            return Err(CoreError::Invalid(format!(
+                "unknown memory_fate {memory_fate}"
+            )));
+        }
+        let confidentiality = payload
+            .get("confidentiality")
+            .and_then(|v| v.as_str())
+            .unwrap_or("C1");
+        let max_confidentiality = payload
+            .get("max_confidentiality")
+            .and_then(|v| v.as_str())
+            .unwrap_or(confidentiality);
+        let conf_rank = Self::confidentiality_rank(confidentiality)?;
+        let max_rank = Self::confidentiality_rank(max_confidentiality)?;
+        if conf_rank > max_rank {
+            return Err(CoreError::Refused("confidentiality_exceeded".into()));
+        }
+        if Self::deadline_exceeded(&self.current_deadline(&job.id)) {
+            return Err(CoreError::Refused("deadline_exceeded".into()));
+        }
         let temp = self.create_agent(
             "temporary",
             &format!("temp-{}", &new_id()[..8]),
@@ -944,7 +1044,7 @@ impl Core {
             objective,
             "observed",
             "delegation",
-            "C1",
+            confidentiality,
         )?;
         if memory_fate == "promote_to_creator" && !creator.is_empty() {
             let items = self.list_memory(&temp.id, 10000)?;
@@ -960,19 +1060,37 @@ impl Core {
             }
             self.audit("agent", &creator, "memory.promoted", &temp.id)?;
         } else if memory_fate == "archive" {
+            if !creator.is_empty() {
+                let items = self.list_memory(&temp.id, 10000)?;
+                for item in items {
+                    self.add_memory(
+                        &creator,
+                        "journal",
+                        &item.content,
+                        &item.provenance_kind,
+                        &format!("archived_from:{}", temp.id),
+                        &item.confidentiality,
+                    )?;
+                }
+            }
             self.audit("agent", &creator, "delegation.archived", &temp.id)?;
         }
         let result = serde_json::json!({
             "status": "done", "summary": format!("completed: {objective}"),
             "temporary_agent": temp.id })
         .to_string();
-        // Typed message back to creator (spec 02), then ephemeral memory erased and temp disabled.
+        // Typed message back to creator enforcing charter confidentiality (spec 02).
+        self.send_agent_message(
+            &temp.id,
+            &creator,
+            "response",
+            confidentiality,
+            max_confidentiality,
+            &result,
+        )?;
+        // Ephemeral memory erased and temporary agent disabled.
         {
             let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO agent_messages(id,sender_id,recipient_id,kind,confidentiality,content,created_at) VALUES (?1,?2,?3,'response','C1',?4,?5)",
-                params![new_id(), temp.id, creator, result, now()],
-            )?;
             conn.execute(
                 "DELETE FROM memory_items WHERE agent_id=?1",
                 params![temp.id],
@@ -1499,5 +1617,213 @@ mod tests {
             .send_agent_message(&main.id, &main.id, "notification", "C1", "C2", "ok-data")
             .unwrap();
         assert!(!msg_id.is_empty());
+    }
+    #[test]
+    fn invalid_budget_json_is_refused() {
+        let c = core();
+        assert!(c
+            .enqueue_job_with_options("echo", "{}", None, None, Some("{not-json"), None)
+            .is_err());
+        assert!(c
+            .enqueue_job_with_options("echo", "{}", None, None, Some(r#"{"max_calls":-1}"#), None)
+            .is_err());
+        assert!(c
+            .enqueue_job_with_options("echo", "{}", None, None, Some("[]"), None)
+            .is_err());
+        // Direct DB corruption of budget_json must also refuse (never pass as "not exceeded").
+        let job = c.enqueue_job("echo", "{}", None, None).unwrap();
+        {
+            let conn = c.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE jobs SET budget_json='{corrupt' WHERE id=?1",
+                params![job.id],
+            )
+            .unwrap();
+        }
+        assert!(c.run_next_job().unwrap());
+        let failed = c.get_job(&job.id).unwrap();
+        assert_eq!(failed.state, "failed");
+        assert!(failed
+            .failure_reason
+            .unwrap_or_default()
+            .contains("invalid_budget"));
+    }
+    #[test]
+    fn delegation_budget_is_debited_and_inherited_from_parent() {
+        let c = core();
+        let main = c.main_agent().unwrap();
+        // Parent allows at most 2 calls total.
+        let parent = c
+            .enqueue_job_with_options(
+                "delegate",
+                r#"{"objective":"parent task"}"#,
+                Some(&main.id),
+                None,
+                Some(r#"{"max_calls":2,"used_calls":0}"#),
+                None,
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        let p_after = c.get_job(&parent.id).unwrap();
+        assert_eq!(p_after.state, "done");
+        let pb: serde_json::Value = serde_json::from_str(&p_after.budget_json).unwrap();
+        assert_eq!(pb["used_calls"], 1);
+
+        // Child inherits parent's remaining budget (1 call left) even if it declares no max_calls.
+        let child1 = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"child one"}"#,
+                Some(&main.id),
+                Some(&parent.id),
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        assert_eq!(c.get_job(&child1.id).unwrap().state, "done");
+        let pb2: serde_json::Value =
+            serde_json::from_str(&c.get_job(&parent.id).unwrap().budget_json).unwrap();
+        assert_eq!(pb2["used_calls"], 2);
+
+        // Second child exceeds parent's inherited max_calls (2/2 already consumed).
+        let child2 = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"child two"}"#,
+                Some(&main.id),
+                Some(&parent.id),
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        let c2 = c.get_job(&child2.id).unwrap();
+        assert_eq!(c2.state, "failed");
+        assert_eq!(c2.failure_reason.as_deref(), Some("budget_exceeded"));
+    }
+    #[test]
+    fn deadline_checked_during_execution() {
+        let c = core();
+        let main = c.main_agent().unwrap();
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339();
+        let job = c
+            .enqueue_job_with_options(
+                "delegate",
+                r#"{"objective":"mid-run deadline"}"#,
+                Some(&main.id),
+                None,
+                None,
+                Some(&future),
+            )
+            .unwrap();
+        let job_id = job.id.clone();
+        assert!(c
+            .run_next_job_with_hook(|core| {
+                // Simulate deadline expiring while the delegation is running.
+                let past = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+                let conn = core.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE jobs SET deadline_at=?1 WHERE id=?2",
+                    params![past, job_id],
+                )
+                .unwrap();
+            })
+            .unwrap());
+        let after = c.get_job(&job.id).unwrap();
+        assert_eq!(after.state, "cancelled");
+        assert_eq!(after.failure_reason.as_deref(), Some("deadline_exceeded"));
+    }
+    #[test]
+    fn delegation_memory_fate_archive_saves_to_journal_and_unknown_refused() {
+        let c = core();
+        let main = c.main_agent().unwrap();
+        // Unknown memory_fate must fail explicitly, never silently fall back to erase.
+        let bad = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"bad fate","memory_fate":"vanish"}"#,
+                Some(&main.id),
+                None,
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        let bad_after = c.get_job(&bad.id).unwrap();
+        assert_eq!(bad_after.state, "failed");
+        assert!(bad_after
+            .failure_reason
+            .unwrap_or_default()
+            .contains("unknown memory_fate"));
+
+        // memory_fate = "archive" copies temp items into creator's journal layer.
+        let ok = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"archive this finding","memory_fate":"archive"}"#,
+                Some(&main.id),
+                None,
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        let ok_after = c.get_job(&ok.id).unwrap();
+        assert_eq!(ok_after.state, "done");
+        let res: serde_json::Value = serde_json::from_str(&ok_after.result_json.unwrap()).unwrap();
+        let temp_id = res["temporary_agent"].as_str().unwrap();
+        assert!(c.list_memory(temp_id, 100).unwrap().is_empty());
+        let main_mem = c.list_memory(&main.id, 100).unwrap();
+        assert_eq!(main_mem.len(), 1);
+        assert_eq!(main_mem[0].layer, "journal");
+        assert_eq!(main_mem[0].content, "archive this finding");
+        assert!(main_mem[0]
+            .provenance_source
+            .contains(&format!("archived_from:{temp_id}")));
+        assert!(c
+            .list_audit(100)
+            .unwrap()
+            .iter()
+            .any(|e| e.action == "delegation.archived" && e.target == temp_id));
+    }
+    #[test]
+    fn delegation_uses_charter_confidentiality_and_enforces_max() {
+        let c = core();
+        let main = c.main_agent().unwrap();
+        // confidentiality C2 with max_confidentiality C2 -> message recorded as C2.
+        let ok = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"sensitive charter","confidentiality":"C2","max_confidentiality":"C2","memory_fate":"promote_to_creator"}"#,
+                Some(&main.id),
+                None,
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        assert_eq!(c.get_job(&ok.id).unwrap().state, "done");
+        let msg_conf: String = {
+            let conn = c.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT confidentiality FROM agent_messages ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(msg_conf, "C2");
+        assert_eq!(
+            c.list_memory(&main.id, 10).unwrap()[0].confidentiality,
+            "C2"
+        );
+
+        // confidentiality C3 above max_confidentiality C1 -> refused.
+        let refused = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"too secret","confidentiality":"C3","max_confidentiality":"C1"}"#,
+                Some(&main.id),
+                None,
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        let refused_after = c.get_job(&refused.id).unwrap();
+        assert_eq!(refused_after.state, "failed");
+        assert!(refused_after
+            .failure_reason
+            .unwrap_or_default()
+            .contains("confidentiality_exceeded"));
     }
 }

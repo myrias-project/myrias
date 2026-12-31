@@ -24,6 +24,15 @@ EX-AGENT-5 (bounded delegation), EX-AGENT-6 (typed messages).
   `failed` with reason `interrupted_by_restart`. Never silently lost,
   never silently duplicated.
 - A job that exceeds its deadline is cancelled; reason `deadline_exceeded`.
+  Deadlines are validated as RFC 3339 on enqueue and checked **before**
+  execution, **during** execution (inside delegation steps), and
+  immediately **before** committing completion.
+- Budgets (`budget_json`): malformed JSON or invalid/negative numeric
+  fields are **refused** (never treated as "not exceeded"). Call usage
+  (`used_calls`) is actually debited when a job runs and propagated up the
+  `parent_job_id` chain; a delegated child job inherits its parent's
+  remaining `max_calls` and cannot exceed it (`EX-AGENT-5`). Real monetary
+  cost metering (`used_cost_cents`) awaits Phase 1 model providers.
 - Handler panic/error → `failed` with the step reached and error message;
   the queue keeps processing other jobs.
 - Phase 0 job kinds: `echo` (returns payload, proves the pipe) and
@@ -34,9 +43,18 @@ EX-AGENT-5 (bounded delegation), EX-AGENT-6 (typed messages).
   charter: objective, provided context, allowed tools, budget
   (cost/time/calls), max confidentiality, deadline.
 - The temporary agent's memory is ephemeral: working items are written
-  under its own agent id and, at the end, are **erased by default**, or
-  archived to the journal, or promoted to the creator — explicit choice or
-  declared rule, never silent. Promotion is audit-logged with origin.
+  under its own agent id and, at the end, are **erased by default**
+  (`memory_fate = "erase"` when omitted), or **archived** to the creator's
+  `journal` layer (`memory_fate = "archive"`, keeping origin
+  `archived_from:<temp_id>`, audit-logged as `delegation.archived`), or
+  **promoted** to the creator (`memory_fate = "promote_to_creator"`,
+  audit-logged as `memory.promoted`). Any unknown `memory_fate` value is
+  refused with an explicit error — never silently treated as `erase`.
+- Confidentiality comes from the delegation charter (`confidentiality`,
+  default `"C1"`, and `max_confidentiality`, default `confidentiality`),
+  never hard-coded. Both are validated against `{C0, C1, C2, C3}`; working
+  memory uses `confidentiality` and the response message is routed through
+  `send_agent_message`, enforcing `max_confidentiality`.
 - Result is structured (`result_json`: status, summary, artefacts) and
   returned to the creator via a typed `agent_messages` row
   (`kind ∈ {request, response, delegation, notification}`, carrying the
@@ -79,6 +97,11 @@ EX-AGENT-5 (bounded delegation), EX-AGENT-6 (typed messages).
 - `delegation_depth_limit_refused`
 - `cascade_cancellation_reaches_descendants`
 - `message_above_max_confidentiality_refused`
+- `invalid_budget_json_is_refused`
+- `delegation_budget_is_debited_and_inherited_from_parent`
+- `deadline_checked_during_execution`
+- `delegation_memory_fate_archive_saves_to_journal_and_unknown_refused`
+- `delegation_uses_charter_confidentiality_and_enforces_max`
 
 ## Out of scope
 Scheduling/cron (Phase 3 spaces), priorities beyond FIFO, distributed

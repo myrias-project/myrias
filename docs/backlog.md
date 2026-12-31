@@ -40,9 +40,12 @@ Status: `todo` · `doing` · `done` · `blocked: <reason>`.
 - [x] **T0.3.3** Restart recovery by job kind. Spec: 02.
   Test: `running_job_recovers_on_restart_by_kind`.
 - [x] **T0.3.4** Temporary-agent delegation: charter, bounds (depth,
-  concurrency, loop detection, budget, deadline), ephemeral memory,
-  explicit promotion to creator, promotion to permanent agent, cascade
-  cancel, typed messages with confidentiality enforcement. Spec: 02.
+  concurrency, loop detection, strict call-budget debit/inheritance,
+  mid-run deadline), ephemeral memory, explicit `archive` (to journal) /
+  `promote_to_creator` / `erase` (unknown refused), promotion to permanent
+  agent, cascade cancel, typed messages with charter-driven confidentiality
+  enforcement (C7). Real monetary cost metering (`used_cost_cents`) deferred
+  to Phase 1 model providers. Spec: 02.
   Tests: names in spec 02, incl. exit-criterion-1 integration test
   `fake_task_traverses_queue_and_survives_restart`.
 
