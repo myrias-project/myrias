@@ -73,18 +73,38 @@ tools = []                    # tool names it may call back into
   at install, not merely unused (EX-PLUG-6).
 
 ### Lifecycle
+- Storage layout (real runtime path, never inside the supplied source dir):
+  - Installed artefacts live under `<data_dir>/plugins/<id>/` (copied from
+    the local source directory at install time; symlinks escaping the
+    source directory are refused; any `data/` directory inside the source
+    is never copied).
+  - Plugin runtime data lives strictly under `<data_dir>/plugins/<id>/data/`.
+- Persistence: the plugin registry is persisted in SQLite (`plugins` table:
+  `id`, `version`, `family`, `manifest_json`, `permissions_json`, `state`,
+  `artefact_hash`, `install_dir`, `last_error`, `created_at`, `updated_at`).
+- Reload on startup: when the binary starts, persisted plugins are reloaded
+  from SQLite. Plugins whose persisted state was `active` verify their
+  artefact hash and reactivate; if reactivation fails (e.g. hash mismatch
+  or missing artefact), startup continues, `last_error` is recorded, state
+  returns to `installed`, and the failure is audit-logged.
 - States: `installed → active ⇄ disabled → uninstalled`.
-- Install: from a local directory (archive/OCI later phases). Copies or
-  registers the artefact under the plugins data dir; records manifest,
-  granted permissions, hash. No auto-install, ever.
+- Install: from a local directory (Phase 0: local path only, no upload;
+  archive/OCI later phases). Copies the artefact under
+  `<data_dir>/plugins/<id>/`; creates `<data_dir>/plugins/<id>/data/`;
+  records manifest, granted permissions, SHA-256 hash, and `installed`
+  state in SQLite. No auto-install, ever.
 - Activate: verifies hash + API compatibility, starts host (spec 04/05),
-  registers in routing/extension registry.
+  registers in extension registry, persists `active` state.
 - Disable: stops processes/instances, removes from registry, keeps data
-  and config, no core restart.
+  and config, persists `disabled` state, no core restart.
 - Uninstall: explicit choice `keep_data` or `erase_data`; removes artefact
-  and registry entry.
-- Every transition audit-logged; a failed transition leaves the previous
-  state and records the reason.
+  and SQLite registry entry. `erase_data` removes `<data_dir>/plugins/<id>/`
+  entirely; `keep_data` removes manifest/artefact/non-data files while
+  preserving `<data_dir>/plugins/<id>/data/`.
+- Every transition (`plugin.installed`, `plugin.activated`,
+  `plugin.activate_failed`, `plugin.disabled`, `plugin.uninstalled`,
+  `plugin.called`) is audit-logged; a failed transition leaves the
+  previous state and records the reason (`last_error`).
 - A plugin that is not installed is not loaded, not listed as an available
   feature, and costs no memory (EX-PLUG-1).
 

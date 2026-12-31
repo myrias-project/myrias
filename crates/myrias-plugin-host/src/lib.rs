@@ -1,14 +1,15 @@
 //! Plugin lifecycle, subprocess host, and Wasmtime component host (specs 03, 04, 05).
 mod wasm;
 
-use myrias_plugin_sdk::{Execution, Manifest, ManifestError, PluginFamily};
-use serde::Serialize;
+pub use myrias_plugin_sdk::Manifest;
+use myrias_plugin_sdk::{Execution, ManifestError, Permissions, PluginFamily};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wasm::{WasmHost, DEFAULT_WASM_FUEL_LIMIT, DEFAULT_WASM_MEMORY_BYTES};
 use wasmtime::component::Component;
@@ -34,12 +35,49 @@ pub enum HostError {
 }
 pub type Result<T> = std::result::Result<T, HostError>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PluginState {
     Installed,
     Active,
     Disabled,
+}
+
+impl PluginState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PluginState::Installed => "installed",
+            PluginState::Active => "active",
+            PluginState::Disabled => "disabled",
+        }
+    }
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "active" => PluginState::Active,
+            "disabled" => PluginState::Disabled,
+            _ => PluginState::Installed,
+        }
+    }
+}
+
+/// Persisted snapshot of an installed plugin (spec 03).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedPlugin {
+    pub manifest: Manifest,
+    pub artefact_hash: String,
+    pub install_dir: PathBuf,
+    pub state: PluginState,
+    pub last_error: Option<String>,
+}
+
+/// Persistence & audit sink injected by the host binary (spec 03).
+/// Keeps `myrias-plugin-host` independent of `myrias-core` and SQLite.
+pub trait PluginRegistryStore: Send + Sync {
+    fn save(&self, plugin: &PersistedPlugin) -> Result<()>;
+    fn load_all(&self) -> Result<Vec<PersistedPlugin>>;
+    fn update_state(&self, id: &str, state: &PluginState, last_error: Option<&str>) -> Result<()>;
+    fn remove(&self, id: &str) -> Result<()>;
+    fn audit(&self, action: &str, target: &str) -> Result<()>;
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +88,9 @@ pub struct PluginSummary {
     pub family: PluginFamily,
     pub execution: Execution,
     pub state: PluginState,
+    pub permissions: Permissions,
+    pub artefact_hash: String,
+    pub last_error: Option<String>,
 }
 
 pub struct InstalledPlugin {
@@ -57,6 +98,7 @@ pub struct InstalledPlugin {
     pub dir: PathBuf,
     pub artefact_hash: String,
     pub state: PluginState,
+    pub last_error: Option<String>,
     child: Option<Child>,
     wasm_component: Option<Component>,
 }
@@ -64,10 +106,114 @@ pub struct InstalledPlugin {
 pub struct PluginHost {
     plugins: Mutex<HashMap<String, InstalledPlugin>>,
     wasm: Mutex<Option<WasmHost>>,
+    plugins_root: PathBuf,
+    owns_root: bool,
+    store: Option<Arc<dyn PluginRegistryStore>>,
     pub call_timeout: Duration,
     pub max_output_bytes: usize,
     pub wasm_memory_bytes: usize,
     pub wasm_fuel_limit: u64,
+}
+
+impl Drop for PluginHost {
+    fn drop(&mut self) {
+        if let Ok(mut plugins) = self.plugins.lock() {
+            for p in plugins.values_mut() {
+                if let Some(mut child) = p.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        if self.owns_root {
+            let _ = std::fs::remove_dir_all(&self.plugins_root);
+        }
+    }
+}
+
+fn copy_plugin_dir(src_root: &Path, src: &Path, dst: &Path) -> Result<()> {
+    let canonical_root = std::fs::canonicalize(src_root)?;
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        // Never copy runtime data from a supplied source directory (spec 03).
+        if name == "data" && src == src_root {
+            continue;
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            let target = std::fs::canonicalize(&path).map_err(|_| {
+                HostError::Refused(format!(
+                    "broken symlink in plugin source: {}",
+                    path.display()
+                ))
+            })?;
+            if !target.starts_with(&canonical_root) {
+                return Err(HostError::Refused(format!(
+                    "symlink escapes plugin source directory: {}",
+                    path.display()
+                )));
+            }
+            if target.is_dir() {
+                copy_plugin_dir(&canonical_root, &target, &dst.join(&name))?;
+            } else {
+                std::fs::copy(&target, dst.join(&name))?;
+            }
+        } else if meta.is_dir() {
+            copy_plugin_dir(&canonical_root, &path, &dst.join(&name))?;
+        } else if meta.is_file() {
+            std::fs::copy(&path, dst.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_non_data_entries(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == "data" {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn make_summary(p: &InstalledPlugin) -> PluginSummary {
+    PluginSummary {
+        id: p.manifest.id.clone(),
+        name: p.manifest.name.clone(),
+        version: p.manifest.version.clone(),
+        family: p.manifest.family.clone(),
+        execution: p.manifest.execution.clone(),
+        state: p.state.clone(),
+        permissions: p.manifest.permissions.clone(),
+        artefact_hash: p.artefact_hash.clone(),
+        last_error: p.last_error.clone(),
+    }
+}
+
+fn unique_temp_root() -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "myrias-plugins-host-{}-{nanos}-{n}",
+        std::process::id()
+    ))
 }
 
 fn hash_file(path: &Path) -> Result<String> {
@@ -91,14 +237,107 @@ impl Default for PluginHost {
 }
 
 impl PluginHost {
+    /// Create an in-memory plugin host backed by an isolated temporary directory
+    /// removed when the host is dropped. Source directories are never mutated.
     pub fn new() -> Self {
+        let root = unique_temp_root();
+        let _ = std::fs::create_dir_all(&root);
         PluginHost {
             plugins: Mutex::new(HashMap::new()),
             wasm: Mutex::new(None),
+            plugins_root: root,
+            owns_root: true,
+            store: None,
             call_timeout: Duration::from_secs(60),
             max_output_bytes: 1024 * 1024,
             wasm_memory_bytes: DEFAULT_WASM_MEMORY_BYTES,
             wasm_fuel_limit: DEFAULT_WASM_FUEL_LIMIT,
+        }
+    }
+    /// Create a plugin host storing installed plugins under `plugins_root` without SQLite persistence.
+    pub fn with_plugins_root(plugins_root: PathBuf) -> Result<Self> {
+        std::fs::create_dir_all(&plugins_root)?;
+        Ok(PluginHost {
+            plugins: Mutex::new(HashMap::new()),
+            wasm: Mutex::new(None),
+            plugins_root,
+            owns_root: false,
+            store: None,
+            call_timeout: Duration::from_secs(60),
+            max_output_bytes: 1024 * 1024,
+            wasm_memory_bytes: DEFAULT_WASM_MEMORY_BYTES,
+            wasm_fuel_limit: DEFAULT_WASM_FUEL_LIMIT,
+        })
+    }
+    /// Open a persisted plugin host under `plugins_root` and reload entries from `store` (spec 03).
+    pub fn open(plugins_root: PathBuf, store: Arc<dyn PluginRegistryStore>) -> Result<Self> {
+        std::fs::create_dir_all(&plugins_root)?;
+        let host = PluginHost {
+            plugins: Mutex::new(HashMap::new()),
+            wasm: Mutex::new(None),
+            plugins_root,
+            owns_root: false,
+            store: Some(store.clone()),
+            call_timeout: Duration::from_secs(60),
+            max_output_bytes: 1024 * 1024,
+            wasm_memory_bytes: DEFAULT_WASM_MEMORY_BYTES,
+            wasm_fuel_limit: DEFAULT_WASM_FUEL_LIMIT,
+        };
+        let records = store.load_all()?;
+        for rec in records {
+            let id = rec.manifest.id.clone();
+            let was_active = rec.state == PluginState::Active;
+            let initial_state = if was_active {
+                PluginState::Installed
+            } else {
+                rec.state.clone()
+            };
+            {
+                let mut plugins = host.plugins.lock().unwrap();
+                plugins.insert(
+                    id.clone(),
+                    InstalledPlugin {
+                        manifest: rec.manifest,
+                        dir: rec.install_dir,
+                        artefact_hash: rec.artefact_hash,
+                        state: initial_state,
+                        last_error: rec.last_error,
+                        child: None,
+                        wasm_component: None,
+                    },
+                );
+            }
+            if was_active {
+                if let Err(e) = host.activate(&id) {
+                    let msg = e.to_string();
+                    let mut plugins = host.plugins.lock().unwrap();
+                    if let Some(p) = plugins.get_mut(&id) {
+                        p.state = PluginState::Installed;
+                        p.last_error = Some(msg.clone());
+                    }
+                    drop(plugins);
+                    let _ = store.update_state(&id, &PluginState::Installed, Some(&msg));
+                    let _ = store.audit("plugin.activate_failed", &id);
+                }
+            }
+        }
+        Ok(host)
+    }
+    /// Return the installed runtime directory for a plugin (`<plugins_root>/<id>`).
+    pub fn plugin_dir(&self, id: &str) -> Option<PathBuf> {
+        self.plugins.lock().unwrap().get(id).map(|p| p.dir.clone())
+    }
+    /// Return the summary of one installed plugin.
+    pub fn summary(&self, id: &str) -> Option<PluginSummary> {
+        self.plugins.lock().unwrap().get(id).map(make_summary)
+    }
+    /// Whether this host is backed by a persistent `PluginRegistryStore` that records audit events.
+    pub fn has_store(&self) -> bool {
+        self.store.is_some()
+    }
+    fn audit(&self, action: &str, target: &str) {
+        if let Some(store) = &self.store {
+            let _ = store.audit(action, target);
         }
     }
     fn ensure_wasm_host<T>(&self, f: impl FnOnce(&WasmHost) -> Result<T>) -> Result<T> {
@@ -111,37 +350,74 @@ impl PluginHost {
             None => Err(HostError::WasmTrap("wasm host unavailable".into())),
         }
     }
-    /// Install from a local directory containing plugin.toml (spec 03).
-    pub fn install(&self, dir: &Path) -> Result<String> {
-        let manifest_text = std::fs::read_to_string(dir.join("plugin.toml"))?;
+    /// Install from a local directory containing `plugin.toml` (spec 03).
+    /// Copies the plugin into `<plugins_root>/<id>/` and creates `data/` there;
+    /// the supplied source directory is never modified.
+    pub fn install(&self, source_dir: &Path) -> Result<String> {
+        let manifest_text = std::fs::read_to_string(source_dir.join("plugin.toml"))?;
         let manifest = Manifest::parse(&manifest_text)?;
-        let artefact = dir.join(&manifest.entrypoint);
-        if !artefact.exists() {
+        let src_artefact = source_dir.join(&manifest.entrypoint);
+        if !src_artefact.exists() {
             return Err(HostError::Refused(format!(
                 "entrypoint {} not found",
                 manifest.entrypoint
             )));
         }
-        let hash = hash_file(&artefact)?;
-        let mut plugins = self.plugins.lock().unwrap();
-        if plugins.contains_key(&manifest.id) {
-            return Err(HostError::Refused(format!(
-                "plugin {} already installed",
-                manifest.id
-            )));
-        }
         let id = manifest.id.clone();
-        plugins.insert(
-            id.clone(),
-            InstalledPlugin {
-                manifest,
-                dir: dir.to_path_buf(),
-                artefact_hash: hash,
-                state: PluginState::Installed,
-                child: None,
-                wasm_component: None,
-            },
-        );
+        let install_dir = self.plugins_root.join(&id);
+        {
+            let plugins = self.plugins.lock().unwrap();
+            if plugins.contains_key(&id) {
+                return Err(HostError::Refused(format!("plugin {id} already installed")));
+            }
+        }
+        if install_dir.exists() {
+            remove_non_data_entries(&install_dir)?;
+        }
+        std::fs::create_dir_all(&self.plugins_root)?;
+        if let Err(e) = copy_plugin_dir(source_dir, source_dir, &install_dir) {
+            let _ = remove_non_data_entries(&install_dir);
+            return Err(e);
+        }
+        let data_dir = install_dir.join("data");
+        std::fs::create_dir_all(&data_dir)?;
+        let installed_artefact = install_dir.join(&manifest.entrypoint);
+        let hash = match hash_file(&installed_artefact) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = remove_non_data_entries(&install_dir);
+                return Err(e);
+            }
+        };
+        let persisted = PersistedPlugin {
+            manifest: manifest.clone(),
+            artefact_hash: hash.clone(),
+            install_dir: install_dir.clone(),
+            state: PluginState::Installed,
+            last_error: None,
+        };
+        if let Some(store) = &self.store {
+            if let Err(e) = store.save(&persisted) {
+                let _ = remove_non_data_entries(&install_dir);
+                return Err(e);
+            }
+        }
+        {
+            let mut plugins = self.plugins.lock().unwrap();
+            plugins.insert(
+                id.clone(),
+                InstalledPlugin {
+                    manifest,
+                    dir: install_dir,
+                    artefact_hash: hash,
+                    state: PluginState::Installed,
+                    last_error: None,
+                    child: None,
+                    wasm_component: None,
+                },
+            );
+        }
+        self.audit("plugin.installed", &id);
         Ok(id)
     }
     pub fn state(&self, id: &str) -> Option<PluginState> {
@@ -167,14 +443,7 @@ impl PluginHost {
             .lock()
             .unwrap()
             .values()
-            .map(|p| PluginSummary {
-                id: p.manifest.id.clone(),
-                name: p.manifest.name.clone(),
-                version: p.manifest.version.clone(),
-                family: p.manifest.family.clone(),
-                execution: p.manifest.execution.clone(),
-                state: p.state.clone(),
-            })
+            .map(make_summary)
             .collect();
         items.sort_by(|a, b| a.id.cmp(&b.id));
         items
@@ -184,24 +453,61 @@ impl PluginHost {
         let p = plugins
             .get_mut(id)
             .ok_or_else(|| HostError::Refused(format!("unknown plugin {id}")))?;
-        let current = hash_file(&p.dir.join(&p.manifest.entrypoint))?;
+        let current = match hash_file(&p.dir.join(&p.manifest.entrypoint)) {
+            Ok(h) => h,
+            Err(e) => {
+                let msg = e.to_string();
+                p.last_error = Some(msg.clone());
+                drop(plugins);
+                if let Some(store) = &self.store {
+                    let _ = store.update_state(id, &PluginState::Installed, Some(&msg));
+                }
+                self.audit("plugin.activate_failed", id);
+                return Err(e);
+            }
+        };
         if current != p.artefact_hash {
-            return Err(HostError::Refused("artefact hash mismatch".into()));
+            let msg = "artefact hash mismatch".to_string();
+            p.last_error = Some(msg.clone());
+            drop(plugins);
+            if let Some(store) = &self.store {
+                let _ = store.update_state(id, &PluginState::Installed, Some(&msg));
+            }
+            self.audit("plugin.activate_failed", id);
+            return Err(HostError::Refused(msg));
         }
         if p.manifest.execution == Execution::Wasm {
             let artefact = p.dir.join(&p.manifest.entrypoint);
             let data_dir = p.dir.join("data");
-            let component = self.ensure_wasm_host(|host| {
+            let component = match self.ensure_wasm_host(|host| {
                 host.load_and_verify(
                     &artefact,
                     &data_dir,
                     self.wasm_memory_bytes,
                     self.wasm_fuel_limit,
                 )
-            })?;
+            }) {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = e.to_string();
+                    p.last_error = Some(msg.clone());
+                    drop(plugins);
+                    if let Some(store) = &self.store {
+                        let _ = store.update_state(id, &PluginState::Installed, Some(&msg));
+                    }
+                    self.audit("plugin.activate_failed", id);
+                    return Err(e);
+                }
+            };
             p.wasm_component = Some(component);
         }
         p.state = PluginState::Active;
+        p.last_error = None;
+        drop(plugins);
+        if let Some(store) = &self.store {
+            store.update_state(id, &PluginState::Active, None)?;
+        }
+        self.audit("plugin.activated", id);
         Ok(())
     }
     pub fn disable(&self, id: &str) -> Result<()> {
@@ -215,22 +521,35 @@ impl PluginHost {
         }
         p.wasm_component = None;
         p.state = PluginState::Disabled;
+        drop(plugins);
+        if let Some(store) = &self.store {
+            store.update_state(id, &PluginState::Disabled, None)?;
+        }
+        self.audit("plugin.disabled", id);
         Ok(())
     }
     pub fn uninstall(&self, id: &str, keep_data: bool) -> Result<()> {
-        self.disable(id).ok();
+        // Ensure any running process/instance is stopped first; ignore error only if already absent.
+        let exists = self.plugins.lock().unwrap().contains_key(id);
+        if !exists {
+            return Err(HostError::Refused(format!("unknown plugin {id}")));
+        }
+        self.disable(id)?;
         let removed = self
             .plugins
             .lock()
             .unwrap()
             .remove(id)
             .ok_or_else(|| HostError::Refused(format!("unknown plugin {id}")))?;
-        if !keep_data {
-            let data_dir = removed.dir.join("data");
-            if data_dir.exists() {
-                let _ = std::fs::remove_dir_all(data_dir);
-            }
+        if keep_data {
+            remove_non_data_entries(&removed.dir)?;
+        } else if removed.dir.exists() {
+            std::fs::remove_dir_all(&removed.dir)?;
         }
+        if let Some(store) = &self.store {
+            store.remove(id)?;
+        }
+        self.audit("plugin.uninstalled", id);
         Ok(())
     }
 
@@ -415,8 +734,10 @@ mod tests {
         .unwrap();
         let host = PluginHost::new();
         let id = host.install(&dir).unwrap();
-        std::fs::write(dir.join("echo_harness.py"), "# tampered\n").unwrap();
+        let installed_dir = host.plugin_dir(&id).unwrap();
+        std::fs::write(installed_dir.join("echo_harness.py"), "# tampered\n").unwrap();
         assert!(host.activate(&id).is_err());
+        assert_eq!(host.state(&id), Some(PluginState::Installed));
         std::fs::remove_dir_all(&dir).ok();
     }
     #[test]

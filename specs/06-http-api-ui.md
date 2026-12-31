@@ -33,15 +33,25 @@ EX-SEC-2 (fail-closed local authentication).
 - Routes (Phase 0): `GET /api/v1/agents`, `GET /api/v1/agents/{id}/memory`
   (scoped, paginated), `POST /api/v1/jobs` (echo/delegate),
   `GET /api/v1/jobs/{id}`, `GET /api/v1/plugins`,
-  `POST /api/v1/plugins/{id}/activate|disable`, `GET /api/v1/audit`
-  (paginated, read-only).
+  `POST /api/v1/plugins/install` (body `{"path": "<local dir>"}`, Phase 0
+  local path only — no upload),
+  `POST /api/v1/plugins/{id}/activate`,
+  `POST /api/v1/plugins/{id}/disable`,
+  `POST /api/v1/plugins/{id}/call` (body `{"method": "...", "params": {...}}`),
+  `POST /api/v1/plugins/{id}/uninstall` (body `{"keep_data": bool}`, required),
+  `GET /api/v1/audit` (paginated, read-only).
+- `GET /api/v1/plugins` includes `permissions`, `artefact_hash`, and
+  `last_error` in addition to `id`, `name`, `version`, `family`,
+  `execution`, and `state`.
 - Errors: `{ "error": { "code": "...", "message": "..." } }` with correct
   HTTP status; internal errors never leak stack traces or secrets.
 - Static page at `/`: single HTML file, no build, mobile-first, lists
-  agents/jobs/plugins, launches the fake task, and shows a running
-  animation driven by polling real job state — it disappears when the job
-  finishes and never stays stuck if the job died (EX-CTX-3). The bearer
-  token is stored only in `sessionStorage` (or in memory), never in
+  agents/jobs/plugins, allows installing a plugin from a local directory,
+  activating/disabling, invoking a test call, and uninstalling with
+  explicit `keep_data` or `erase_data`, launches the fake task, and shows a
+  running animation driven by polling real job state — it disappears when
+  the job finishes and never stays stuck if the job died (EX-CTX-3). The
+  bearer token is stored only in `sessionStorage` (or in memory), never in
   `localStorage`.
 
 ## Edge cases and errors

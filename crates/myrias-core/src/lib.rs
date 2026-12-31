@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 pub const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 pub const MIGRATION_0002: &str = include_str!("../../../migrations/0002_api_token.sql");
+pub const MIGRATION_0003: &str = include_str!("../../../migrations/0003_plugins_registry.sql");
 pub const SHARED_SCOPE: &str = "shared";
 pub const MAX_DELEGATION_DEPTH: u32 = 3;
 pub const MAX_CONCURRENT_TEMPORARY: u32 = 8;
@@ -83,6 +84,22 @@ pub struct AuditEntry {
     pub target: String,
 }
 
+/// Persisted plugin registry row (spec 03).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginRecord {
+    pub id: String,
+    pub version: String,
+    pub family: String,
+    pub manifest_json: String,
+    pub permissions_json: String,
+    pub state: String,
+    pub artefact_hash: String,
+    pub install_dir: String,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// Secret value wrapper: Debug never shows the value (spec 01).
 pub struct SecretValue(pub String);
 impl std::fmt::Debug for SecretValue {
@@ -118,17 +135,33 @@ impl Core {
         Ok(core)
     }
     fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(MIGRATION_0001)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_version(version) VALUES (1)",
-            [],
+        let mut conn = self.conn.lock().unwrap();
+        // Ensure schema_version exists before checking applied versions.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);",
         )?;
-        conn.execute_batch(MIGRATION_0002)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_version(version) VALUES (2)",
-            [],
-        )?;
+        let migrations: [(i64, &str); 3] = [
+            (1, MIGRATION_0001),
+            (2, MIGRATION_0002),
+            (3, MIGRATION_0003),
+        ];
+        for (version, sql) in migrations {
+            let applied: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM schema_version WHERE version=?1",
+                params![version],
+                |r| r.get(0),
+            )?;
+            if applied > 0 {
+                continue;
+            }
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.execute(
+                "INSERT INTO schema_version(version) VALUES (?1)",
+                params![version],
+            )?;
+            tx.commit()?;
+        }
         Ok(())
     }
     pub fn schema_version(&self) -> Result<i64> {
@@ -534,6 +567,106 @@ impl Core {
             matched |= digest.as_bytes().ct_eq(hash.as_bytes());
         }
         Ok(bool::from(matched))
+    }
+
+    // ---- Persisted plugin registry (spec 03) ----
+    /// Insert a newly installed plugin record into the registry.
+    pub fn insert_plugin(&self, rec: &PluginRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let ts = now();
+        conn.execute(
+            "INSERT INTO plugins(id,version,family,manifest_json,permissions_json,state,artefact_hash,install_dir,last_error,created_at,updated_at) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                rec.id,
+                rec.version,
+                rec.family,
+                rec.manifest_json,
+                rec.permissions_json,
+                rec.state,
+                rec.artefact_hash,
+                rec.install_dir,
+                rec.last_error,
+                ts,
+                ts
+            ],
+        )
+        .map_err(|e| CoreError::Refused(format!("cannot insert plugin {}: {e}", rec.id)))?;
+        Ok(())
+    }
+    /// Fetch one plugin registry record by id.
+    pub fn get_plugin_record(&self, id: &str) -> Result<PluginRecord> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id,version,family,manifest_json,permissions_json,state,artefact_hash,install_dir,last_error,created_at,updated_at FROM plugins WHERE id=?1",
+            params![id],
+            |r| {
+                Ok(PluginRecord {
+                    id: r.get(0)?,
+                    version: r.get(1)?,
+                    family: r.get(2)?,
+                    manifest_json: r.get(3)?,
+                    permissions_json: r.get(4)?,
+                    state: r.get(5)?,
+                    artefact_hash: r.get(6)?,
+                    install_dir: r.get(7)?,
+                    last_error: r.get(8)?,
+                    created_at: r.get(9)?,
+                    updated_at: r.get(10)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::NotFound(format!("plugin {id}")))
+    }
+    /// List all persisted plugin registry records ordered by id.
+    pub fn list_plugin_records(&self) -> Result<Vec<PluginRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id,version,family,manifest_json,permissions_json,state,artefact_hash,install_dir,last_error,created_at,updated_at FROM plugins ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PluginRecord {
+                id: r.get(0)?,
+                version: r.get(1)?,
+                family: r.get(2)?,
+                manifest_json: r.get(3)?,
+                permissions_json: r.get(4)?,
+                state: r.get(5)?,
+                artefact_hash: r.get(6)?,
+                install_dir: r.get(7)?,
+                last_error: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+    /// Update a persisted plugin's state and optional last_error.
+    pub fn update_plugin_state(
+        &self,
+        id: &str,
+        state: &str,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE plugins SET state=?1,last_error=?2,updated_at=?3 WHERE id=?4",
+            params![state, last_error, now(), id],
+        )?;
+        if n == 0 {
+            return Err(CoreError::NotFound(format!("plugin {id}")));
+        }
+        Ok(())
+    }
+    /// Remove a plugin record from the registry.
+    pub fn delete_plugin_record(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM plugins WHERE id=?1", params![id])?;
+        if n == 0 {
+            return Err(CoreError::NotFound(format!("plugin {id}")));
+        }
+        Ok(())
     }
 }
 
@@ -1075,9 +1208,9 @@ mod tests {
     #[test]
     fn migrations_are_idempotent() {
         let c = core();
-        assert_eq!(c.schema_version().unwrap(), 2);
+        assert_eq!(c.schema_version().unwrap(), 3);
         c.migrate().unwrap();
-        assert_eq!(c.schema_version().unwrap(), 2);
+        assert_eq!(c.schema_version().unwrap(), 3);
     }
     #[test]
     fn delete_agent_without_memory_fate_is_refused() {

@@ -1,5 +1,5 @@
 //! Myrias binary: wires core + API, runs the job loop (specs 02, 06, 07).
-use myrias_api::{router, AppState};
+use myrias_api::{router, AppState, CorePluginStore};
 use myrias_core::Core;
 use myrias_plugin_host::PluginHost;
 use std::io::{Read, Write};
@@ -138,7 +138,20 @@ async fn main() {
     };
 
     let bind = std::env::var("MYRIAS_BIND").unwrap_or_else(|_| "127.0.0.1:8787".into());
-    let plugins = Arc::new(PluginHost::new());
+    let plugins_root = data_path.join("plugins");
+    let plugins = Arc::new(
+        PluginHost::open(
+            plugins_root.clone(),
+            Arc::new(CorePluginStore(core.clone())),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "cannot initialise plugin registry at {}: {e}",
+                plugins_root.display()
+            );
+            std::process::exit(1);
+        }),
+    );
     let state = AppState {
         core: core.clone(),
         plugins,

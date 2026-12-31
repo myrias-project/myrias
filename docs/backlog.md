@@ -65,18 +65,24 @@ Status: `todo` · `doing` · `done` · `blocked: <reason>`.
   fixtures and tests (filesystem, network, infinite loop, wrong WIT). Spec: 05.
 - [x] **T0.5.4** `plugins/echo-provider-py` subprocess provider proving
   language agnosticism. Spec: 05.
-- [x] **T0.5.5** EX-PLUG-10 integration test in CI
-  (`crates/myrias/tests/ex_plug_10.rs`). Spec: 03.
+- [x] **T0.5.5** EX-PLUG-10 end-to-end integration test in CI
+  (`crates/myrias/tests/ex_plug_10.rs`, C2): auth active, HTTP install
+  into `<data>/plugins/<id>/`, WASM provider + subprocess harness calls,
+  SQLite persistence and reload across restart, uninstall keep/erase data.
+  Spec: 03, 06.
   Test: `ex_plug_10_fake_provider_and_harness_lifecycle`.
 
 ## Step 0.6 — HTTP API and static page
-- [x] **T0.6.1** Bearer-token auth (`MYRIAS_API_TOKEN` or generated local
-  token stored hashed and shown once), JSON error shape, JSON 404 fallback.
-  Spec: 06.
-- [x] **T0.6.2** Agents/memory/jobs/plugins/audit routes. Spec: 06.
-- [x] **T0.6.3** Static page: agents/jobs/plugins with activate/disable
-  buttons, launch fake task, real-state running animation, mobile-first.
-  Spec: 06.
+- [x] **T0.6.1** Fail-closed bearer-token auth (C1, `EX-SEC-2`):
+  `MYRIAS_API_TOKEN` or generated local token written 0600 to
+  `<data>/api.token` and stored hashed (never logged), constant-time
+  compare, JSON error shape, JSON 404 fallback. Spec: 06.
+- [x] **T0.6.2** Agents/memory/jobs/plugins (install/activate/disable/call/
+  uninstall backed by SQLite registry, C2)/audit routes. Spec: 03, 06.
+- [x] **T0.6.3** Static page: agents/jobs/plugins with local install,
+  activate/disable, test call, and uninstall (keep/erase data) buttons,
+  `sessionStorage` token field, launch fake task, real-state running
+  animation, mobile-first. Spec: 06.
 
 ## Step 0.7 — Acceptance and NAS measurement
 - [ ] **T0.7.1** Deploy on reference NAS (TrueNAS custom app), measure
