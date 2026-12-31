@@ -22,8 +22,29 @@ EX-FOUR-2 (capability sheet, declared side).
 - A harness is a complete delegated agent, never simulated as a model API,
   and vice versa (EX-FOUR-1).
 - Unknown family or incompatible plugin-API version → installation refused
-  with the reason shown. Plugin API version is semver; core accepts same
-  major, `>=` minor it implements; deprecation policy per EX-PLUG-7.
+  with a clear reason naming both the requested and implemented versions.
+  Plugin API version is `major.minor` (semver-style):
+  - **Pre-1.0 (`0.x`)**: strict `major.minor` equality (`plugin == core`),
+    because minor bumps may break compatibility in `0.x`.
+  - **Stable (`>= 1.0`)**: same major and `plugin.minor <= core.minor`
+    (a core implementing `1.2` accepts plugins targeting `1.0`, `1.1`, or
+    `1.2`, and refuses plugins requiring newer `1.3` or another major).
+  - Examples:
+
+    | Core API | Plugin API | Result | Reason |
+    |---|---|---|---|
+    | `0.1` | `0.1` | accepted | exact `0.x` match |
+    | `0.1` | `0.0` | refused | different `0.x` minor |
+    | `0.1` | `0.2` | refused | different `0.x` minor (breaking in `0.x`) |
+    | `0.1` | `0.99` | refused | different `0.x` minor (breaking in `0.x`) |
+    | `0.1` | `1.0` | refused | different major |
+    | `1.2` | `1.0` | accepted | same major, plugin minor ≤ core minor |
+    | `1.2` | `1.2` | accepted | same major, equal minor |
+    | `1.2` | `1.3` | refused | plugin requires newer minor |
+    | `1.2` | `0.9` | refused | different major |
+    | `1.2` | `2.0` | refused | different major |
+
+  Deprecation policy per EX-PLUG-7.
 
 ### Manifest `plugin.toml` (all fields mandatory unless marked optional)
 ```toml
