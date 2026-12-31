@@ -40,9 +40,12 @@ Status: `todo` · `doing` · `done` · `blocked: <reason>`.
 - [x] **T0.3.3** Restart recovery by job kind. Spec: 02.
   Test: `running_job_recovers_on_restart_by_kind`.
 - [x] **T0.3.4** Temporary-agent delegation: charter, bounds (depth,
-  concurrency, loop detection, budget, deadline), ephemeral memory,
-  explicit promotion to creator, promotion to permanent agent, cascade
-  cancel, typed messages with confidentiality enforcement. Spec: 02.
+  concurrency, loop detection, strict call-budget debit/inheritance,
+  mid-run deadline), ephemeral memory, explicit `archive` (to journal) /
+  `promote_to_creator` / `erase` (unknown refused), promotion to permanent
+  agent, cascade cancel, typed messages with charter-driven confidentiality
+  enforcement (C7). Real monetary cost metering (`used_cost_cents`) deferred
+  to Phase 1 model providers. Spec: 02.
   Tests: names in spec 02, incl. exit-criterion-1 integration test
   `fake_task_traverses_queue_and_survives_restart`.
 
@@ -51,7 +54,10 @@ Status: `todo` · `doing` · `done` · `blocked: <reason>`.
 - [x] **T0.4.2** Lifecycle install/activate/disable/uninstall + registry +
   audit. Spec: 03.
 - [x] **T0.4.3** JSON-RPC stdio host: env cleaning, secret injection,
-  timeout, output caps, crash handling. Spec: 04.
+  timeout, continuous stderr drain (64 KiB ring buffer), pre-allocation
+  bounded stdout cap, Unix `setrlimit` CPU/memory caps, concurrent disable,
+  crash handling (C6). Filesystem and network egress remain unconfined in
+  Phase 0 subprocess host (documented in spec 04). Spec: 04.
 - [x] **T0.4.4** `plugins/echo-harness` Python reference plugin + tests.
   Spec: 03, 04.
 
@@ -59,24 +65,34 @@ Status: `todo` · `doing` · `done` · `blocked: <reason>`.
 - [x] **T0.5.1** WIT v0 for `model-provider` in `wit/model-provider.wit`
   (`myrias:plugin@0.1.0`). Spec: 05.
 - [x] **T0.5.2** Wasmtime component host (`wasmtime =52.0.1`,
-  `wasmtime-wasi =52.0.1`): capabilities per manifest, memory/fuel limits,
-  typed trap errors. Spec: 05.
+  `wasmtime-wasi =52.0.1`): manifest `directories` enforced in both
+  directions, unsupported WASM permissions (`network_domains`/`secrets`/
+  `tools`) explicitly refused at activation, binary size & compile-time
+  caps, memory/fuel limits, typed trap errors (C5). Spec: 05.
 - [x] **T0.5.3** `plugins/echo-provider` Rust component + hostile sandbox
-  fixtures and tests (filesystem, network, infinite loop, wrong WIT). Spec: 05.
+  fixtures and tests (filesystem, live local TCP listener with control
+  check, `data/` permission gate, oversized artefact, infinite loop,
+  wrong WIT, C5). Spec: 05.
 - [x] **T0.5.4** `plugins/echo-provider-py` subprocess provider proving
   language agnosticism. Spec: 05.
-- [x] **T0.5.5** EX-PLUG-10 integration test in CI
-  (`crates/myrias/tests/ex_plug_10.rs`). Spec: 03.
+- [x] **T0.5.5** EX-PLUG-10 end-to-end integration test in CI
+  (`crates/myrias/tests/ex_plug_10.rs`, C2): auth active, HTTP install
+  into `<data>/plugins/<id>/`, WASM provider + subprocess harness calls,
+  SQLite persistence and reload across restart, uninstall keep/erase data.
+  Spec: 03, 06.
   Test: `ex_plug_10_fake_provider_and_harness_lifecycle`.
 
 ## Step 0.6 — HTTP API and static page
-- [x] **T0.6.1** Bearer-token auth (`MYRIAS_API_TOKEN` or generated local
-  token stored hashed and shown once), JSON error shape, JSON 404 fallback.
-  Spec: 06.
-- [x] **T0.6.2** Agents/memory/jobs/plugins/audit routes. Spec: 06.
-- [x] **T0.6.3** Static page: agents/jobs/plugins with activate/disable
-  buttons, launch fake task, real-state running animation, mobile-first.
-  Spec: 06.
+- [x] **T0.6.1** Fail-closed bearer-token auth (C1, `EX-SEC-2`):
+  `MYRIAS_API_TOKEN` or generated local token written 0600 to
+  `<data>/api.token` and stored hashed (never logged), constant-time
+  compare, JSON error shape, JSON 404 fallback. Spec: 06.
+- [x] **T0.6.2** Agents/memory/jobs/plugins (install/activate/disable/call/
+  uninstall backed by SQLite registry, C2)/audit routes. Spec: 03, 06.
+- [x] **T0.6.3** Static page: agents/jobs/plugins with local install,
+  activate/disable, test call, and uninstall (keep/erase data) buttons,
+  `sessionStorage` token field, launch fake task, real-state running
+  animation, mobile-first. Spec: 06.
 
 ## Step 0.7 — Acceptance and NAS measurement
 - [ ] **T0.7.1** Deploy on reference NAS (TrueNAS custom app), measure

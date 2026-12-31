@@ -61,7 +61,11 @@ fn is_safe_relative(p: &str) -> bool {
     !p.is_empty() && !p.starts_with('/') && !p.split('/').any(|s| s == ".." || s.is_empty())
 }
 
-fn is_compatible_api(plugin_api: &str, core_api: &str) -> bool {
+/// Check whether a plugin API version is compatible with the core API version (spec 03).
+///
+/// - For `0.x`: strict `major.minor` equality (`plugin == core`).
+/// - For `>= 1.0`: same major and `plugin.minor <= core.minor`.
+pub fn is_compatible_api(plugin_api: &str, core_api: &str) -> bool {
     let parse = |s: &str| -> Option<(u64, u64)> {
         let mut parts = s.split('.');
         let major = parts.next()?.parse().ok()?;
@@ -72,7 +76,8 @@ fn is_compatible_api(plugin_api: &str, core_api: &str) -> bool {
         Some((major, minor))
     };
     match (parse(plugin_api), parse(core_api)) {
-        (Some((pmaj, pmin)), Some((cmaj, cmin))) => pmaj == cmaj && pmin >= cmin,
+        (Some((0, pmin)), Some((0, cmin))) => pmin == cmin,
+        (Some((pmaj, pmin)), Some((cmaj, cmin))) if cmaj >= 1 => pmaj == cmaj && pmin <= cmin,
         _ => false,
     }
 }
@@ -105,7 +110,10 @@ impl Manifest {
             }
         }
         if !is_compatible_api(&self.plugin_api, PLUGIN_API_VERSION) {
-            return Err(ManifestError::IncompatibleApi(self.plugin_api.clone()));
+            return Err(ManifestError::IncompatibleApi(format!(
+                "requested {}, core implements {} (0.x requires exact match; >=1.0 requires same major and plugin minor <= core minor)",
+                self.plugin_api, PLUGIN_API_VERSION
+            )));
         }
         if !is_safe_relative(&self.entrypoint) {
             return Err(bad("entrypoint must be a safe relative path"));
@@ -193,8 +201,29 @@ tools = []
         ));
     }
     #[test]
-    fn compatible_plugin_api_minor_accepted() {
-        assert!(Manifest::parse(&GOOD.replace("\"0.1\"", "\"0.2\"")).is_ok());
+    fn plugin_api_0x_requires_exact_minor() {
+        assert!(Manifest::parse(GOOD).is_ok());
+        for bad in ["0.0", "0.2", "0.99", "1.0", "9.9"] {
+            assert!(
+                matches!(
+                    Manifest::parse(&GOOD.replace("\"0.1\"", &format!("\"{bad}\""))),
+                    Err(ManifestError::IncompatibleApi(_))
+                ),
+                "expected {bad} to be refused on core API 0.1"
+            );
+        }
+    }
+    #[test]
+    fn plugin_api_1x_allows_older_or_equal_minor_only() {
+        assert!(is_compatible_api("1.0", "1.2"));
+        assert!(is_compatible_api("1.1", "1.2"));
+        assert!(is_compatible_api("1.2", "1.2"));
+        assert!(!is_compatible_api("1.3", "1.2"));
+        assert!(!is_compatible_api("0.9", "1.2"));
+        assert!(!is_compatible_api("2.0", "1.2"));
+        assert!(is_compatible_api("0.1", "0.1"));
+        assert!(!is_compatible_api("0.2", "0.1"));
+        assert!(!is_compatible_api("0.99", "0.1"));
     }
     #[test]
     fn core_rule_violating_permission_refused_at_install() {

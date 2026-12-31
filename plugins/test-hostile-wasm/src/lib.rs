@@ -52,16 +52,31 @@ impl Guest for HostilePlugin {
                 }
                 Err("fs_denied".to_string())
             }
-            "__net_escape__" => match std::net::TcpStream::connect("127.0.0.1:80") {
-                Ok(_) => Ok(CompletionResponse {
-                    content: "ESCAPED:network".to_string(),
+            "__data_write__" => match std::fs::write("probe.txt", "ok") {
+                Ok(()) => Ok(CompletionResponse {
+                    content: "DATA_WRITE_OK".to_string(),
                     usage: Usage {
                         input_tokens: 1,
                         output_tokens: 1,
                     },
                 }),
-                Err(e) => Err(format!("net_denied: {e}")),
+                Err(e) => Err(format!("data_write_denied: {e}")),
             },
+            cmd if cmd.starts_with("__net_escape__") => {
+                let target = cmd
+                    .strip_prefix("__net_escape__:")
+                    .unwrap_or("127.0.0.1:80");
+                match std::net::TcpStream::connect(target) {
+                    Ok(_) => Ok(CompletionResponse {
+                        content: "ESCAPED:network".to_string(),
+                        usage: Usage {
+                            input_tokens: 1,
+                            output_tokens: 1,
+                        },
+                    }),
+                    Err(e) => Err(format!("net_denied: {e}")),
+                }
+            }
             "__infinite_loop__" => {
                 let mut x: u64 = 0;
                 loop {

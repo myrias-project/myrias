@@ -22,8 +22,29 @@ EX-FOUR-2 (capability sheet, declared side).
 - A harness is a complete delegated agent, never simulated as a model API,
   and vice versa (EX-FOUR-1).
 - Unknown family or incompatible plugin-API version → installation refused
-  with the reason shown. Plugin API version is semver; core accepts same
-  major, `>=` minor it implements; deprecation policy per EX-PLUG-7.
+  with a clear reason naming both the requested and implemented versions.
+  Plugin API version is `major.minor` (semver-style):
+  - **Pre-1.0 (`0.x`)**: strict `major.minor` equality (`plugin == core`),
+    because minor bumps may break compatibility in `0.x`.
+  - **Stable (`>= 1.0`)**: same major and `plugin.minor <= core.minor`
+    (a core implementing `1.2` accepts plugins targeting `1.0`, `1.1`, or
+    `1.2`, and refuses plugins requiring newer `1.3` or another major).
+  - Examples:
+
+    | Core API | Plugin API | Result | Reason |
+    |---|---|---|---|
+    | `0.1` | `0.1` | accepted | exact `0.x` match |
+    | `0.1` | `0.0` | refused | different `0.x` minor |
+    | `0.1` | `0.2` | refused | different `0.x` minor (breaking in `0.x`) |
+    | `0.1` | `0.99` | refused | different `0.x` minor (breaking in `0.x`) |
+    | `0.1` | `1.0` | refused | different major |
+    | `1.2` | `1.0` | accepted | same major, plugin minor ≤ core minor |
+    | `1.2` | `1.2` | accepted | same major, equal minor |
+    | `1.2` | `1.3` | refused | plugin requires newer minor |
+    | `1.2` | `0.9` | refused | different major |
+    | `1.2` | `2.0` | refused | different major |
+
+  Deprecation policy per EX-PLUG-7.
 
 ### Manifest `plugin.toml` (all fields mandatory unless marked optional)
 ```toml
@@ -52,18 +73,38 @@ tools = []                    # tool names it may call back into
   at install, not merely unused (EX-PLUG-6).
 
 ### Lifecycle
+- Storage layout (real runtime path, never inside the supplied source dir):
+  - Installed artefacts live under `<data_dir>/plugins/<id>/` (copied from
+    the local source directory at install time; symlinks escaping the
+    source directory are refused; any `data/` directory inside the source
+    is never copied).
+  - Plugin runtime data lives strictly under `<data_dir>/plugins/<id>/data/`.
+- Persistence: the plugin registry is persisted in SQLite (`plugins` table:
+  `id`, `version`, `family`, `manifest_json`, `permissions_json`, `state`,
+  `artefact_hash`, `install_dir`, `last_error`, `created_at`, `updated_at`).
+- Reload on startup: when the binary starts, persisted plugins are reloaded
+  from SQLite. Plugins whose persisted state was `active` verify their
+  artefact hash and reactivate; if reactivation fails (e.g. hash mismatch
+  or missing artefact), startup continues, `last_error` is recorded, state
+  returns to `installed`, and the failure is audit-logged.
 - States: `installed → active ⇄ disabled → uninstalled`.
-- Install: from a local directory (archive/OCI later phases). Copies or
-  registers the artefact under the plugins data dir; records manifest,
-  granted permissions, hash. No auto-install, ever.
+- Install: from a local directory (Phase 0: local path only, no upload;
+  archive/OCI later phases). Copies the artefact under
+  `<data_dir>/plugins/<id>/`; creates `<data_dir>/plugins/<id>/data/`;
+  records manifest, granted permissions, SHA-256 hash, and `installed`
+  state in SQLite. No auto-install, ever.
 - Activate: verifies hash + API compatibility, starts host (spec 04/05),
-  registers in routing/extension registry.
+  registers in extension registry, persists `active` state.
 - Disable: stops processes/instances, removes from registry, keeps data
-  and config, no core restart.
+  and config, persists `disabled` state, no core restart.
 - Uninstall: explicit choice `keep_data` or `erase_data`; removes artefact
-  and registry entry.
-- Every transition audit-logged; a failed transition leaves the previous
-  state and records the reason.
+  and SQLite registry entry. `erase_data` removes `<data_dir>/plugins/<id>/`
+  entirely; `keep_data` removes manifest/artefact/non-data files while
+  preserving `<data_dir>/plugins/<id>/data/`.
+- Every transition (`plugin.installed`, `plugin.activated`,
+  `plugin.activate_failed`, `plugin.disabled`, `plugin.uninstalled`,
+  `plugin.called`) is audit-logged; a failed transition leaves the
+  previous state and records the reason (`last_error`).
 - A plugin that is not installed is not loaded, not listed as an available
   feature, and costs no memory (EX-PLUG-1).
 

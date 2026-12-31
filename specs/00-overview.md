@@ -31,3 +31,7 @@ from the project specification, 106 numbered requirements) and phases.
 - Timestamps: UTC, RFC 3339, stored as text. IDs: UUIDv4 text unless stated.
 - JSON fields are `snake_case`. Unknown JSON fields are ignored on input,
   never echoed back as trusted data.
+- **EX-LIC-2 amendment (ADR 0011, 2026-12-31):** systematic `Generated-by`
+  declarations are no longer required on commits or PRs (owner decision).
+  Mandatory pre-merge review by a human or second agent (`EX-ARCH-6`) and
+  full submitter accountability remain required.

@@ -7,9 +7,13 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use myrias_core::Core;
-use myrias_plugin_host::{HostError, PluginHost};
+use myrias_core::{Core, PluginRecord};
+use myrias_plugin_host::{
+    HostError, Manifest, PersistedPlugin, PluginHost, PluginRegistryStore, PluginState,
+};
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Maximum accepted JSON request body size (spec 06: oversized -> 413).
@@ -46,21 +50,31 @@ fn err(status: StatusCode, code: &str, message: &str) -> impl IntoResponse {
         Json(serde_json::json!({"error":{"code":code,"message":message}})),
     )
 }
+fn internal_err(context: &str, detail: impl std::fmt::Display) -> impl IntoResponse {
+    eprintln!("internal error ({context}): {detail}");
+    err(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "internal server error",
+    )
+}
 fn authorised(state: &AppState, headers: &HeaderMap) -> bool {
-    let bearer = headers
+    let Some(bearer) = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
     if let Some(token) = &state.api_token {
-        return bearer == Some(token.as_str());
+        return !token.trim().is_empty() && myrias_core::constant_time_token_eq(bearer, token);
     }
     if state.core.has_api_token().unwrap_or(false) {
-        return match bearer {
-            Some(candidate) => state.core.verify_api_token(candidate).unwrap_or(false),
-            None => false,
-        };
+        return state.core.verify_api_token(bearer).unwrap_or(false);
     }
-    true
+    // Fail-closed (spec 06, EX-SEC-2): never serve /api/v1 without a configured token.
+    false
 }
 macro_rules! auth {
     ($state:expr, $headers:expr) => {
@@ -86,32 +100,33 @@ async fn list_agents(State(s): State<AppState>, h: HeaderMap) -> axum::response:
     auth!(s, h);
     match s.core.list_agents() {
         Ok(a) => Json(serde_json::json!({"agents": a})).into_response(),
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("list_agents", e).into_response(),
     }
 }
 async fn agent_memory(
     State(s): State<AppState>,
     h: HeaderMap,
     Path(id): Path<String>,
-    Query(page): Query<PageParams>,
+    page: Result<Query<PageParams>, axum::extract::rejection::QueryRejection>,
 ) -> axum::response::Response {
     auth!(s, h);
+    let Query(page) = match page {
+        Ok(q) => q,
+        Err(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+                "invalid query parameters",
+            )
+            .into_response();
+        }
+    };
     let (limit, offset) = page.resolved();
     match s.core.list_memory_paged(&id, limit, offset) {
         Ok(m) => {
             Json(serde_json::json!({"memory": m, "limit": limit, "offset": offset})).into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("agent_memory", e).into_response(),
     }
 }
 #[derive(Deserialize)]
@@ -169,12 +184,7 @@ async fn create_job(
         None,
     ) {
         Ok(job) => (StatusCode::CREATED, Json(serde_json::json!({"job": job}))).into_response(),
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("create_job", e).into_response(),
     }
 }
 async fn get_job(
@@ -192,33 +202,268 @@ async fn list_jobs(State(s): State<AppState>, h: HeaderMap) -> axum::response::R
     auth!(s, h);
     match s.core.list_jobs(100) {
         Ok(j) => Json(serde_json::json!({"jobs": j})).into_response(),
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("list_jobs", e).into_response(),
     }
 }
 async fn list_audit(
     State(s): State<AppState>,
     h: HeaderMap,
-    Query(page): Query<PageParams>,
+    page: Result<Query<PageParams>, axum::extract::rejection::QueryRejection>,
 ) -> axum::response::Response {
     auth!(s, h);
+    let Query(page) = match page {
+        Ok(q) => q,
+        Err(_) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_query",
+                "invalid query parameters",
+            )
+            .into_response();
+        }
+    };
     let (limit, offset) = page.resolved();
     match s.core.list_audit_paged(limit, offset) {
         Ok(a) => {
             Json(serde_json::json!({"audit": a, "limit": limit, "offset": offset})).into_response()
         }
-        Err(e) => err(
+        Err(e) => internal_err("list_audit", e).into_response(),
+    }
+}
+/// Adapter persisting `PluginHost` state and lifecycle audit events into `Core` SQLite (spec 03).
+pub struct CorePluginStore(pub Arc<Core>);
+
+impl PluginRegistryStore for CorePluginStore {
+    fn save(&self, plugin: &PersistedPlugin) -> myrias_plugin_host::Result<()> {
+        let manifest_json = serde_json::to_string(&plugin.manifest)
+            .map_err(|e| HostError::Protocol(format!("serialize manifest: {e}")))?;
+        let permissions_json = serde_json::to_string(&plugin.manifest.permissions)
+            .map_err(|e| HostError::Protocol(format!("serialize permissions: {e}")))?;
+        let family = serde_json::to_value(&plugin.manifest.family)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let rec = PluginRecord {
+            id: plugin.manifest.id.clone(),
+            version: plugin.manifest.version.clone(),
+            family,
+            manifest_json,
+            permissions_json,
+            state: plugin.state.as_str().to_string(),
+            artefact_hash: plugin.artefact_hash.clone(),
+            install_dir: plugin.install_dir.to_string_lossy().into_owned(),
+            last_error: plugin.last_error.clone(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        self.0
+            .insert_plugin(&rec)
+            .map_err(|e| HostError::Refused(e.to_string()))
+    }
+
+    fn load_all(&self) -> myrias_plugin_host::Result<Vec<PersistedPlugin>> {
+        let records = self
+            .0
+            .list_plugin_records()
+            .map_err(|e| HostError::Refused(e.to_string()))?;
+        let mut out = Vec::with_capacity(records.len());
+        for rec in records {
+            let manifest: Manifest = serde_json::from_str(&rec.manifest_json).map_err(|e| {
+                HostError::Protocol(format!("corrupt persisted manifest for {}: {e}", rec.id))
+            })?;
+            out.push(PersistedPlugin {
+                manifest,
+                artefact_hash: rec.artefact_hash,
+                install_dir: PathBuf::from(rec.install_dir),
+                state: PluginState::parse(&rec.state),
+                last_error: rec.last_error,
+            });
+        }
+        Ok(out)
+    }
+
+    fn update_state(
+        &self,
+        id: &str,
+        state: &PluginState,
+        last_error: Option<&str>,
+    ) -> myrias_plugin_host::Result<()> {
+        self.0
+            .update_plugin_state(id, state.as_str(), last_error)
+            .map_err(|e| HostError::Refused(e.to_string()))
+    }
+
+    fn remove(&self, id: &str) -> myrias_plugin_host::Result<()> {
+        self.0
+            .delete_plugin_record(id)
+            .map_err(|e| HostError::Refused(e.to_string()))
+    }
+
+    fn audit(&self, action: &str, target: &str) -> myrias_plugin_host::Result<()> {
+        self.0
+            .audit("user", "", action, target)
+            .map_err(|e| HostError::Refused(e.to_string()))
+    }
+}
+
+async fn read_json_body<T: serde::de::DeserializeOwned>(
+    body: Body,
+) -> Result<T, axum::response::Response> {
+    let raw: Bytes = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES)
+        .await
+        .map_err(|_| {
+            err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "request body exceeds maximum allowed size",
+            )
+            .into_response()
+        })?;
+    serde_json::from_slice(&raw).map_err(|e| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "bad_json",
+            &format!("malformed JSON: {e}"),
+        )
+        .into_response()
+    })
+}
+
+#[derive(Deserialize)]
+struct InstallPluginReq {
+    path: String,
+}
+async fn install_plugin(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    body: Body,
+) -> axum::response::Response {
+    auth!(s, h);
+    let req: InstallPluginReq = match read_json_body(body).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let path = req.path.trim();
+    if path.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "invalid_path", "path is required").into_response();
+    }
+    let dir = PathBuf::from(path);
+    match s.plugins.install(&dir) {
+        Ok(id) => {
+            if !s.plugins.has_store() {
+                let _ = s.core.audit("user", "", "plugin.installed", &id);
+            }
+            let summary = s.plugins.summary(&id);
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({"plugin": summary})),
+            )
+                .into_response()
+        }
+        Err(HostError::Refused(msg)) if msg.contains("already installed") => {
+            err(StatusCode::CONFLICT, "plugin_already_installed", &msg).into_response()
+        }
+        Err(HostError::Manifest(e)) => {
+            err(StatusCode::BAD_REQUEST, "invalid_manifest", &e.to_string()).into_response()
+        }
+        Err(HostError::Refused(msg)) => {
+            err(StatusCode::BAD_REQUEST, "plugin_install_refused", &msg).into_response()
+        }
+        Err(HostError::Io(e)) => {
+            err(StatusCode::BAD_REQUEST, "plugin_install_io", &e.to_string()).into_response()
+        }
+        Err(e) => internal_err("install_plugin", e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CallPluginReq {
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+async fn call_plugin(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Body,
+) -> axum::response::Response {
+    auth!(s, h);
+    let req: CallPluginReq = match read_json_body(body).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let plugins = s.plugins.clone();
+    let call_id = id.clone();
+    let method = req.method;
+    let params = req.params;
+    let res = tokio::task::spawn_blocking(move || {
+        plugins.call(&call_id, &method, params, &HashMap::new())
+    })
+    .await;
+    match res {
+        Ok(Ok(result)) => {
+            let _ = s.core.audit("user", "", "plugin.called", &id);
+            Json(serde_json::json!({"id": id, "result": result})).into_response()
+        }
+        Ok(Err(HostError::Refused(msg))) if msg.starts_with("unknown plugin ") => {
+            err(StatusCode::NOT_FOUND, "plugin_not_found", &msg).into_response()
+        }
+        Ok(Err(HostError::Refused(msg))) => {
+            err(StatusCode::CONFLICT, "plugin_call_refused", &msg).into_response()
+        }
+        Ok(Err(e)) => {
+            let _ = s.core.audit("user", "", "plugin.call_failed", &id);
+            err(
+                StatusCode::BAD_GATEWAY,
+                "plugin_call_failed",
+                &e.to_string(),
+            )
+            .into_response()
+        }
+        Err(_) => err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
-            &e.to_string(),
+            "internal server error",
         )
         .into_response(),
     }
 }
+
+#[derive(Deserialize)]
+struct UninstallPluginReq {
+    keep_data: bool,
+}
+async fn uninstall_plugin(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    body: Body,
+) -> axum::response::Response {
+    auth!(s, h);
+    let req: UninstallPluginReq = match read_json_body(body).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match s.plugins.uninstall(&id, req.keep_data) {
+        Ok(()) => {
+            if !s.plugins.has_store() {
+                let _ = s.core.audit("user", "", "plugin.uninstalled", &id);
+            }
+            Json(serde_json::json!({
+                "id": id,
+                "state": "uninstalled",
+                "keep_data": req.keep_data,
+            }))
+            .into_response()
+        }
+        Err(HostError::Refused(msg)) if msg.starts_with("unknown plugin ") => {
+            err(StatusCode::NOT_FOUND, "plugin_not_found", &msg).into_response()
+        }
+        Err(e) => internal_err("uninstall_plugin", e).into_response(),
+    }
+}
+
 async fn list_plugins(State(s): State<AppState>, h: HeaderMap) -> axum::response::Response {
     auth!(s, h);
     Json(serde_json::json!({"plugins": s.plugins.list()})).into_response()
@@ -231,14 +476,18 @@ async fn activate_plugin(
     auth!(s, h);
     match s.plugins.activate(&id) {
         Ok(()) => {
-            let _ = s.core.audit("user", "", "plugin.activated", &id);
+            if !s.plugins.has_store() {
+                let _ = s.core.audit("user", "", "plugin.activated", &id);
+            }
             Json(serde_json::json!({"id": id, "state": "active"})).into_response()
         }
         Err(HostError::Refused(msg)) if msg.starts_with("unknown plugin ") => {
             err(StatusCode::NOT_FOUND, "plugin_not_found", &msg).into_response()
         }
         Err(e) => {
-            let _ = s.core.audit("user", "", "plugin.activate_failed", &id);
+            if !s.plugins.has_store() {
+                let _ = s.core.audit("user", "", "plugin.activate_failed", &id);
+            }
             err(
                 StatusCode::CONFLICT,
                 "plugin_activate_failed",
@@ -256,22 +505,26 @@ async fn disable_plugin(
     auth!(s, h);
     match s.plugins.disable(&id) {
         Ok(()) => {
-            let _ = s.core.audit("user", "", "plugin.disabled", &id);
+            if !s.plugins.has_store() {
+                let _ = s.core.audit("user", "", "plugin.disabled", &id);
+            }
             Json(serde_json::json!({"id": id, "state": "disabled"})).into_response()
         }
         Err(HostError::Refused(msg)) if msg.starts_with("unknown plugin ") => {
             err(StatusCode::NOT_FOUND, "plugin_not_found", &msg).into_response()
         }
-        Err(e) => err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "plugin_disable_failed",
-            &e.to_string(),
-        )
-        .into_response(),
+        Err(e) => internal_err("disable_plugin", e).into_response(),
     }
 }
 async fn not_found() -> impl IntoResponse {
     err(StatusCode::NOT_FOUND, "not_found", "route not found")
+}
+async fn method_not_allowed() -> impl IntoResponse {
+    err(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "method not allowed",
+    )
 }
 
 pub fn router(state: AppState) -> Router {
@@ -283,9 +536,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/jobs", get(list_jobs).post(create_job))
         .route("/api/v1/jobs/{id}", get(get_job))
         .route("/api/v1/plugins", get(list_plugins))
+        .route("/api/v1/plugins/install", post(install_plugin))
         .route("/api/v1/plugins/{id}/activate", post(activate_plugin))
         .route("/api/v1/plugins/{id}/disable", post(disable_plugin))
+        .route("/api/v1/plugins/{id}/call", post(call_plugin))
+        .route("/api/v1/plugins/{id}/uninstall", post(uninstall_plugin))
         .route("/api/v1/audit", get(list_audit))
+        .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
         .with_state(state)
 }
@@ -340,6 +597,29 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
     #[tokio::test]
+    async fn api_fails_closed_without_any_token_configured() {
+        let resp = app(None)
+            .oneshot(Request::get("/api/v1/agents").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let resp = app(None)
+            .oneshot(
+                Request::get("/api/v1/agents")
+                    .header("authorization", "Bearer arbitrary")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+    #[test]
+    fn ui_does_not_use_local_storage() {
+        let html = include_str!("../../../ui/index.html");
+        assert!(!html.contains("localStorage"));
+    }
+    #[tokio::test]
     async fn generated_api_token_is_stored_hashed_and_required() {
         let core = Arc::new(Core::open_in_memory(None).unwrap());
         let token = core.ensure_api_token().unwrap().expect("token generated");
@@ -391,12 +671,13 @@ mod tests {
         let app = router(AppState {
             core,
             plugins,
-            api_token: None,
+            api_token: Some("test-token".into()),
         });
         let resp = app
             .clone()
             .oneshot(
                 Request::get(format!("/api/v1/agents/{}/memory", other.id))
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -407,6 +688,7 @@ mod tests {
         let resp = app
             .oneshot(
                 Request::get(format!("/api/v1/agents/{}/memory", main.id))
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -424,6 +706,42 @@ mod tests {
         assert!(body_text(resp).await.contains("\"not_found\""));
     }
     #[tokio::test]
+    async fn method_not_allowed_returns_json_405() {
+        let resp = app(Some("test-token".into()))
+            .oneshot(
+                Request::delete("/api/v1/agents")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(body_text(resp).await.contains("\"method_not_allowed\""));
+    }
+    #[tokio::test]
+    async fn invalid_query_params_returns_json_400() {
+        let resp = app(Some("test-token".into()))
+            .oneshot(
+                Request::get("/api/v1/audit?limit=not-a-number")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(body_text(resp).await.contains("\"invalid_query\""));
+    }
+    #[tokio::test]
+    async fn internal_error_never_leaks_details() {
+        let resp = internal_err("test", "sqlite path /secret/leak.db failed").into_response();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let text = body_text(resp).await;
+        assert!(!text.contains("/secret/leak.db"));
+        assert!(text.contains("internal server error"));
+    }
+    #[tokio::test]
     async fn plugins_routes_list_activate_and_disable() {
         let core = Arc::new(Core::open_in_memory(None).unwrap());
         let plugins = Arc::new(PluginHost::new());
@@ -433,11 +751,16 @@ mod tests {
         let app = router(AppState {
             core: core.clone(),
             plugins: plugins.clone(),
-            api_token: None,
+            api_token: Some("test-token".into()),
         });
         let resp = app
             .clone()
-            .oneshot(Request::get("/api/v1/plugins").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/v1/plugins")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -449,6 +772,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::post("/api/v1/plugins/echo-harness/activate")
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -461,6 +785,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::post("/api/v1/plugins/echo-harness/disable")
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -472,6 +797,7 @@ mod tests {
         let resp = app
             .oneshot(
                 Request::post("/api/v1/plugins/missing/activate")
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -496,12 +822,13 @@ mod tests {
         let router = router(AppState {
             core: core.clone(),
             plugins,
-            api_token: None,
+            api_token: Some("test-token".into()),
         });
         let resp = router
             .clone()
             .oneshot(
                 Request::post("/api/v1/jobs")
+                    .header("authorization", "Bearer test-token")
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"kind":"echo","payload":{"hello":"world"}}"#))
                     .unwrap(),
@@ -516,6 +843,7 @@ mod tests {
         let resp = router
             .oneshot(
                 Request::get(format!("/api/v1/jobs/{id}"))
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -525,9 +853,10 @@ mod tests {
     }
     #[tokio::test]
     async fn errors_are_json_with_codes() {
-        let resp = app(None)
+        let resp = app(Some("test-token".into()))
             .oneshot(
                 Request::get("/api/v1/jobs/nope")
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -538,9 +867,10 @@ mod tests {
     }
     #[tokio::test]
     async fn malformed_json_returns_json_400() {
-        let resp = app(None)
+        let resp = app(Some("test-token".into()))
             .oneshot(
                 Request::post("/api/v1/jobs")
+                    .header("authorization", "Bearer test-token")
                     .header("content-type", "application/json")
                     .body(Body::from("{not-valid-json"))
                     .unwrap(),
@@ -553,9 +883,10 @@ mod tests {
     #[tokio::test]
     async fn oversized_body_returns_json_413() {
         let huge = "a".repeat(MAX_REQUEST_BODY_BYTES + 128);
-        let resp = app(None)
+        let resp = app(Some("test-token".into()))
             .oneshot(
                 Request::post("/api/v1/jobs")
+                    .header("authorization", "Bearer test-token")
                     .header("content-type", "application/json")
                     .body(Body::from(format!(
                         r#"{{"kind":"echo","payload":"{huge}"}}"#
@@ -587,7 +918,7 @@ mod tests {
         let app = router(AppState {
             core,
             plugins: Arc::new(PluginHost::new()),
-            api_token: None,
+            api_token: Some("test-token".into()),
         });
         let resp = app
             .clone()
@@ -596,6 +927,7 @@ mod tests {
                     "/api/v1/agents/{}/memory?limit=2&offset=1",
                     main.id
                 ))
+                .header("authorization", "Bearer test-token")
                 .body(Body::empty())
                 .unwrap(),
             )
@@ -610,6 +942,7 @@ mod tests {
         let resp = app
             .oneshot(
                 Request::get("/api/v1/audit?limit=3&offset=1")
+                    .header("authorization", "Bearer test-token")
                     .body(Body::empty())
                     .unwrap(),
             )

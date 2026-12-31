@@ -8,6 +8,7 @@ use std::sync::Mutex;
 
 pub const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 pub const MIGRATION_0002: &str = include_str!("../../../migrations/0002_api_token.sql");
+pub const MIGRATION_0003: &str = include_str!("../../../migrations/0003_plugins_registry.sql");
 pub const SHARED_SCOPE: &str = "shared";
 pub const MAX_DELEGATION_DEPTH: u32 = 3;
 pub const MAX_CONCURRENT_TEMPORARY: u32 = 8;
@@ -83,6 +84,22 @@ pub struct AuditEntry {
     pub target: String,
 }
 
+/// Persisted plugin registry row (spec 03).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PluginRecord {
+    pub id: String,
+    pub version: String,
+    pub family: String,
+    pub manifest_json: String,
+    pub permissions_json: String,
+    pub state: String,
+    pub artefact_hash: String,
+    pub install_dir: String,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// Secret value wrapper: Debug never shows the value (spec 01).
 pub struct SecretValue(pub String);
 impl std::fmt::Debug for SecretValue {
@@ -118,17 +135,33 @@ impl Core {
         Ok(core)
     }
     fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(MIGRATION_0001)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_version(version) VALUES (1)",
-            [],
+        let mut conn = self.conn.lock().unwrap();
+        // Ensure schema_version exists before checking applied versions.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);",
         )?;
-        conn.execute_batch(MIGRATION_0002)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_version(version) VALUES (2)",
-            [],
-        )?;
+        let migrations: [(i64, &str); 3] = [
+            (1, MIGRATION_0001),
+            (2, MIGRATION_0002),
+            (3, MIGRATION_0003),
+        ];
+        for (version, sql) in migrations {
+            let applied: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM schema_version WHERE version=?1",
+                params![version],
+                |r| r.get(0),
+            )?;
+            if applied > 0 {
+                continue;
+            }
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.execute(
+                "INSERT INTO schema_version(version) VALUES (?1)",
+                params![version],
+            )?;
+            tx.commit()?;
+        }
         Ok(())
     }
     pub fn schema_version(&self) -> Result<i64> {
@@ -477,12 +510,20 @@ impl Core {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    // ---- Local API bearer token (spec 06) ----
-    fn hash_token(token: &str) -> String {
+    // ---- Local API bearer token (spec 06, EX-SEC-2) ----
+    fn hash_token_bytes(token: &str) -> [u8; 32] {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(token.as_bytes());
-        format!("{:x}", hasher.finalize())
+        hasher.finalize().into()
+    }
+    fn hash_token(token: &str) -> String {
+        let digest = Self::hash_token_bytes(token);
+        let mut out = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            out.push_str(&format!("{b:02x}"));
+        }
+        out
     }
     /// Generate and store a hashed local bearer token once (spec 06).
     /// Returns `Ok(Some(plaintext))` only on first creation, `Ok(None)` thereafter.
@@ -513,16 +554,131 @@ impl Core {
         Ok(count > 0)
     }
     pub fn verify_api_token(&self, candidate: &str) -> Result<bool> {
+        use subtle::{Choice, ConstantTimeEq};
         let digest = Self::hash_token(candidate);
-        let conn = self.conn.lock().unwrap();
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM api_tokens WHERE token_hash=?1",
-            params![digest],
-            |r| r.get(0),
-        )?;
-        Ok(count > 0)
+        let stored: Vec<String> = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare("SELECT token_hash FROM api_tokens")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut matched = Choice::from(0u8);
+        for hash in stored {
+            matched |= digest.as_bytes().ct_eq(hash.as_bytes());
+        }
+        Ok(bool::from(matched))
     }
 
+    // ---- Persisted plugin registry (spec 03) ----
+    /// Insert a newly installed plugin record into the registry.
+    pub fn insert_plugin(&self, rec: &PluginRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let ts = now();
+        conn.execute(
+            "INSERT INTO plugins(id,version,family,manifest_json,permissions_json,state,artefact_hash,install_dir,last_error,created_at,updated_at) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                rec.id,
+                rec.version,
+                rec.family,
+                rec.manifest_json,
+                rec.permissions_json,
+                rec.state,
+                rec.artefact_hash,
+                rec.install_dir,
+                rec.last_error,
+                ts,
+                ts
+            ],
+        )
+        .map_err(|e| CoreError::Refused(format!("cannot insert plugin {}: {e}", rec.id)))?;
+        Ok(())
+    }
+    /// Fetch one plugin registry record by id.
+    pub fn get_plugin_record(&self, id: &str) -> Result<PluginRecord> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id,version,family,manifest_json,permissions_json,state,artefact_hash,install_dir,last_error,created_at,updated_at FROM plugins WHERE id=?1",
+            params![id],
+            |r| {
+                Ok(PluginRecord {
+                    id: r.get(0)?,
+                    version: r.get(1)?,
+                    family: r.get(2)?,
+                    manifest_json: r.get(3)?,
+                    permissions_json: r.get(4)?,
+                    state: r.get(5)?,
+                    artefact_hash: r.get(6)?,
+                    install_dir: r.get(7)?,
+                    last_error: r.get(8)?,
+                    created_at: r.get(9)?,
+                    updated_at: r.get(10)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::NotFound(format!("plugin {id}")))
+    }
+    /// List all persisted plugin registry records ordered by id.
+    pub fn list_plugin_records(&self) -> Result<Vec<PluginRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id,version,family,manifest_json,permissions_json,state,artefact_hash,install_dir,last_error,created_at,updated_at FROM plugins ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PluginRecord {
+                id: r.get(0)?,
+                version: r.get(1)?,
+                family: r.get(2)?,
+                manifest_json: r.get(3)?,
+                permissions_json: r.get(4)?,
+                state: r.get(5)?,
+                artefact_hash: r.get(6)?,
+                install_dir: r.get(7)?,
+                last_error: r.get(8)?,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+    /// Update a persisted plugin's state and optional last_error.
+    pub fn update_plugin_state(
+        &self,
+        id: &str,
+        state: &str,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE plugins SET state=?1,last_error=?2,updated_at=?3 WHERE id=?4",
+            params![state, last_error, now(), id],
+        )?;
+        if n == 0 {
+            return Err(CoreError::NotFound(format!("plugin {id}")));
+        }
+        Ok(())
+    }
+    /// Remove a plugin record from the registry.
+    pub fn delete_plugin_record(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM plugins WHERE id=?1", params![id])?;
+        if n == 0 {
+            return Err(CoreError::NotFound(format!("plugin {id}")));
+        }
+        Ok(())
+    }
+}
+
+/// Compare two bearer tokens in constant time by comparing their SHA-256 digests (spec 06, EX-SEC-2).
+pub fn constant_time_token_eq(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    let ha = Core::hash_token_bytes(a);
+    let hb = Core::hash_token_bytes(b);
+    bool::from(ha.ct_eq(&hb))
+}
+
+impl Core {
     // ---- Jobs and delegation (spec 02) ----
     pub fn enqueue_job(
         &self,
@@ -543,8 +699,13 @@ impl Core {
         budget_json: Option<&str>,
         deadline_at: Option<&str>,
     ) -> Result<Job> {
-        let id = new_id();
         let budget = budget_json.unwrap_or("{}");
+        Self::parse_budget(budget)?;
+        if let Some(ts) = deadline_at {
+            chrono::DateTime::parse_from_rfc3339(ts)
+                .map_err(|e| CoreError::Invalid(format!("invalid deadline_at: {e}")))?;
+        }
+        let id = new_id();
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
@@ -615,6 +776,28 @@ impl Core {
         }
         self.audit("system", "", &format!("job.{state}"), id)
     }
+    /// Transition a job only if it is currently `running` (never overwrite cancellation).
+    fn set_job_state_if_running(
+        &self,
+        id: &str,
+        state: &str,
+        reason: Option<&str>,
+        result: Option<&str>,
+    ) -> Result<bool> {
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE jobs SET state=?1,failure_reason=?2,result_json=COALESCE(?3,result_json),finished_at=?4 WHERE id=?5 AND state='running'",
+                params![state, reason, result, now(), id],
+            )?
+        };
+        if changed > 0 {
+            self.audit("system", "", &format!("job.{state}"), id)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
     /// Restart recovery (spec 02): idempotent kinds requeue, others fail.
     pub fn recover_jobs(&self) -> Result<()> {
         let running: Vec<Job> = self
@@ -631,8 +814,24 @@ impl Core {
         }
         Ok(())
     }
+    /// Cancel a pending or running job and cascade to active descendants (spec 02).
+    /// Refuses to overwrite a job that is already in a terminal state.
     pub fn cancel_job(&self, id: &str) -> Result<()> {
-        self.set_job_state(id, "cancelled", Some("cancelled_by_user"), None)?;
+        let changed = {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE jobs SET state='cancelled',failure_reason='cancelled_by_user',finished_at=?1 WHERE id=?2 AND state IN ('pending','running')",
+                params![now(), id],
+            )?
+        };
+        if changed == 0 {
+            let existing = self.get_job(id)?;
+            return Err(CoreError::Refused(format!(
+                "cannot cancel job {id} in state {}",
+                existing.state
+            )));
+        }
+        self.audit("system", "", "job.cancelled", id)?;
         // Cascade to descendants (spec 02).
         let children: Vec<Job> = self
             .list_jobs(10000)?
@@ -643,7 +842,7 @@ impl Core {
             })
             .collect();
         for child in children {
-            self.cancel_job(&child.id)?;
+            let _ = self.cancel_job(&child.id);
         }
         Ok(())
     }
@@ -655,10 +854,29 @@ impl Core {
         }
         false
     }
-    fn budget_exceeded(budget_json: &str) -> bool {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(budget_json) else {
-            return false;
-        };
+    fn parse_budget(budget_json: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
+        let v: serde_json::Value = serde_json::from_str(budget_json)
+            .map_err(|e| CoreError::Invalid(format!("invalid_budget: {e}")))?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| CoreError::Invalid("invalid_budget: expected JSON object".into()))?;
+        for field in [
+            "max_calls",
+            "used_calls",
+            "max_cost_cents",
+            "used_cost_cents",
+        ] {
+            if let Some(val) = obj.get(field) {
+                if val.as_u64().is_none() {
+                    return Err(CoreError::Invalid(format!(
+                        "invalid_budget: {field} must be a non-negative integer"
+                    )));
+                }
+            }
+        }
+        Ok(obj.clone())
+    }
+    fn budget_map_exceeded(v: &serde_json::Map<String, serde_json::Value>) -> bool {
         let used_calls = v.get("used_calls").and_then(|x| x.as_u64()).unwrap_or(0);
         if let Some(max_calls) = v.get("max_calls").and_then(|x| x.as_u64()) {
             if used_calls >= max_calls {
@@ -676,9 +894,48 @@ impl Core {
         }
         false
     }
+    /// Validate budgets on `job` and its ancestor chain, then debit `used_calls` by 1 (EX-AGENT-5).
+    fn check_and_debit_budget(&self, job: &Job) -> Result<()> {
+        let mut chain: Vec<(String, serde_json::Map<String, serde_json::Value>)> = Vec::new();
+        let mut visited = std::collections::HashSet::new();
+        let mut cur = Some(job.clone());
+        while let Some(j) = cur {
+            if !visited.insert(j.id.clone()) {
+                return Err(CoreError::Refused("delegation_loop_detected".into()));
+            }
+            let map = Self::parse_budget(&j.budget_json)?;
+            if Self::budget_map_exceeded(&map) {
+                return Err(CoreError::Refused("budget_exceeded".into()));
+            }
+            let parent_id = j.parent_job_id.clone();
+            chain.push((j.id, map));
+            cur = parent_id.and_then(|pid| self.get_job(&pid).ok());
+        }
+        let conn = self.conn.lock().unwrap();
+        for (id, mut map) in chain {
+            let used = map.get("used_calls").and_then(|x| x.as_u64()).unwrap_or(0);
+            map.insert("used_calls".to_string(), serde_json::json!(used + 1));
+            let updated = serde_json::Value::Object(map).to_string();
+            conn.execute(
+                "UPDATE jobs SET budget_json=?1 WHERE id=?2",
+                params![updated, id],
+            )?;
+        }
+        Ok(())
+    }
+    fn current_deadline(&self, job_id: &str) -> Option<String> {
+        self.get_job(job_id).ok().and_then(|j| j.deadline_at)
+    }
     /// Run one pending job synchronously. Returns true if a job ran.
     /// The binary wraps this in a Tokio loop; tests call it directly.
     pub fn run_next_job(&self) -> Result<bool> {
+        self.run_next_job_inner::<fn(&Self)>(None)
+    }
+    #[cfg(test)]
+    pub(crate) fn run_next_job_with_hook<F: FnOnce(&Self)>(&self, hook: F) -> Result<bool> {
+        self.run_next_job_inner(Some(hook))
+    }
+    fn run_next_job_inner<F: FnOnce(&Self)>(&self, mid_run_hook: Option<F>) -> Result<bool> {
         let job = match self
             .list_jobs(10000)?
             .into_iter()
@@ -692,13 +949,18 @@ impl Core {
             self.set_job_state(&job.id, "cancelled", Some("deadline_exceeded"), None)?;
             return Ok(true);
         }
-        if Self::budget_exceeded(&job.budget_json) {
-            self.set_job_state(
-                &job.id,
-                "failed",
-                Some("budget_exceeded"),
-                Some(r#"{"status":"partial","reason":"budget_exceeded"}"#),
-            )?;
+        if let Err(e) = self.check_and_debit_budget(&job) {
+            let reason = e.to_string();
+            if reason.contains("budget_exceeded") {
+                self.set_job_state(
+                    &job.id,
+                    "failed",
+                    Some("budget_exceeded"),
+                    Some(r#"{"status":"partial","reason":"budget_exceeded"}"#),
+                )?;
+            } else {
+                self.set_job_state(&job.id, "failed", Some(&reason), None)?;
+            }
             return Ok(true);
         }
         {
@@ -708,14 +970,40 @@ impl Core {
                 params![now(), job.id],
             )?;
         }
+        if let Some(hook) = mid_run_hook {
+            hook(self);
+        }
+        if Self::deadline_exceeded(&self.current_deadline(&job.id)) {
+            let _ = self.set_job_state_if_running(
+                &job.id,
+                "cancelled",
+                Some("deadline_exceeded"),
+                None,
+            )?;
+            return Ok(true);
+        }
         let outcome: Result<String> = match job.kind.as_str() {
             "echo" => Ok(serde_json::json!({"status":"done","echo": job.payload_json}).to_string()),
             "delegate" => self.run_delegate(&job),
             other => Err(CoreError::Refused(format!("unknown job kind {other}"))),
         };
+        if Self::deadline_exceeded(&self.current_deadline(&job.id)) {
+            let _ = self.set_job_state_if_running(
+                &job.id,
+                "cancelled",
+                Some("deadline_exceeded"),
+                None,
+            )?;
+            return Ok(true);
+        }
         match outcome {
-            Ok(result) => self.set_job_state(&job.id, "done", None, Some(&result))?,
-            Err(e) => self.set_job_state(&job.id, "failed", Some(&e.to_string()), None)?,
+            Ok(result) => {
+                let _ = self.set_job_state_if_running(&job.id, "done", None, Some(&result))?;
+            }
+            Err(e) => {
+                let _ =
+                    self.set_job_state_if_running(&job.id, "failed", Some(&e.to_string()), None)?;
+            }
         }
         Ok(true)
     }
@@ -775,6 +1063,27 @@ impl Core {
             .get("memory_fate")
             .and_then(|v| v.as_str())
             .unwrap_or("erase");
+        if !matches!(memory_fate, "erase" | "promote_to_creator" | "archive") {
+            return Err(CoreError::Invalid(format!(
+                "unknown memory_fate {memory_fate}"
+            )));
+        }
+        let confidentiality = payload
+            .get("confidentiality")
+            .and_then(|v| v.as_str())
+            .unwrap_or("C1");
+        let max_confidentiality = payload
+            .get("max_confidentiality")
+            .and_then(|v| v.as_str())
+            .unwrap_or(confidentiality);
+        let conf_rank = Self::confidentiality_rank(confidentiality)?;
+        let max_rank = Self::confidentiality_rank(max_confidentiality)?;
+        if conf_rank > max_rank {
+            return Err(CoreError::Refused("confidentiality_exceeded".into()));
+        }
+        if Self::deadline_exceeded(&self.current_deadline(&job.id)) {
+            return Err(CoreError::Refused("deadline_exceeded".into()));
+        }
         let temp = self.create_agent(
             "temporary",
             &format!("temp-{}", &new_id()[..8]),
@@ -788,7 +1097,7 @@ impl Core {
             objective,
             "observed",
             "delegation",
-            "C1",
+            confidentiality,
         )?;
         if memory_fate == "promote_to_creator" && !creator.is_empty() {
             let items = self.list_memory(&temp.id, 10000)?;
@@ -804,19 +1113,37 @@ impl Core {
             }
             self.audit("agent", &creator, "memory.promoted", &temp.id)?;
         } else if memory_fate == "archive" {
+            if !creator.is_empty() {
+                let items = self.list_memory(&temp.id, 10000)?;
+                for item in items {
+                    self.add_memory(
+                        &creator,
+                        "journal",
+                        &item.content,
+                        &item.provenance_kind,
+                        &format!("archived_from:{}", temp.id),
+                        &item.confidentiality,
+                    )?;
+                }
+            }
             self.audit("agent", &creator, "delegation.archived", &temp.id)?;
         }
         let result = serde_json::json!({
             "status": "done", "summary": format!("completed: {objective}"),
             "temporary_agent": temp.id })
         .to_string();
-        // Typed message back to creator (spec 02), then ephemeral memory erased and temp disabled.
+        // Typed message back to creator enforcing charter confidentiality (spec 02).
+        self.send_agent_message(
+            &temp.id,
+            &creator,
+            "response",
+            confidentiality,
+            max_confidentiality,
+            &result,
+        )?;
+        // Ephemeral memory erased and temporary agent disabled.
         {
             let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO agent_messages(id,sender_id,recipient_id,kind,confidentiality,content,created_at) VALUES (?1,?2,?3,'response','C1',?4,?5)",
-                params![new_id(), temp.id, creator, result, now()],
-            )?;
             conn.execute(
                 "DELETE FROM memory_items WHERE agent_id=?1",
                 params![temp.id],
@@ -1052,9 +1379,9 @@ mod tests {
     #[test]
     fn migrations_are_idempotent() {
         let c = core();
-        assert_eq!(c.schema_version().unwrap(), 2);
+        assert_eq!(c.schema_version().unwrap(), 3);
         c.migrate().unwrap();
-        assert_eq!(c.schema_version().unwrap(), 2);
+        assert_eq!(c.schema_version().unwrap(), 3);
     }
     #[test]
     fn delete_agent_without_memory_fate_is_refused() {
@@ -1343,5 +1670,238 @@ mod tests {
             .send_agent_message(&main.id, &main.id, "notification", "C1", "C2", "ok-data")
             .unwrap();
         assert!(!msg_id.is_empty());
+    }
+    #[test]
+    fn invalid_budget_json_is_refused() {
+        let c = core();
+        assert!(c
+            .enqueue_job_with_options("echo", "{}", None, None, Some("{not-json"), None)
+            .is_err());
+        assert!(c
+            .enqueue_job_with_options("echo", "{}", None, None, Some(r#"{"max_calls":-1}"#), None)
+            .is_err());
+        assert!(c
+            .enqueue_job_with_options("echo", "{}", None, None, Some("[]"), None)
+            .is_err());
+        // Direct DB corruption of budget_json must also refuse (never pass as "not exceeded").
+        let job = c.enqueue_job("echo", "{}", None, None).unwrap();
+        {
+            let conn = c.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE jobs SET budget_json='{corrupt' WHERE id=?1",
+                params![job.id],
+            )
+            .unwrap();
+        }
+        assert!(c.run_next_job().unwrap());
+        let failed = c.get_job(&job.id).unwrap();
+        assert_eq!(failed.state, "failed");
+        assert!(failed
+            .failure_reason
+            .unwrap_or_default()
+            .contains("invalid_budget"));
+    }
+    #[test]
+    fn delegation_budget_is_debited_and_inherited_from_parent() {
+        let c = core();
+        let main = c.main_agent().unwrap();
+        // Parent allows at most 2 calls total.
+        let parent = c
+            .enqueue_job_with_options(
+                "delegate",
+                r#"{"objective":"parent task"}"#,
+                Some(&main.id),
+                None,
+                Some(r#"{"max_calls":2,"used_calls":0}"#),
+                None,
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        let p_after = c.get_job(&parent.id).unwrap();
+        assert_eq!(p_after.state, "done");
+        let pb: serde_json::Value = serde_json::from_str(&p_after.budget_json).unwrap();
+        assert_eq!(pb["used_calls"], 1);
+
+        // Child inherits parent's remaining budget (1 call left) even if it declares no max_calls.
+        let child1 = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"child one"}"#,
+                Some(&main.id),
+                Some(&parent.id),
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        assert_eq!(c.get_job(&child1.id).unwrap().state, "done");
+        let pb2: serde_json::Value =
+            serde_json::from_str(&c.get_job(&parent.id).unwrap().budget_json).unwrap();
+        assert_eq!(pb2["used_calls"], 2);
+
+        // Second child exceeds parent's inherited max_calls (2/2 already consumed).
+        let child2 = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"child two"}"#,
+                Some(&main.id),
+                Some(&parent.id),
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        let c2 = c.get_job(&child2.id).unwrap();
+        assert_eq!(c2.state, "failed");
+        assert_eq!(c2.failure_reason.as_deref(), Some("budget_exceeded"));
+    }
+    #[test]
+    fn deadline_checked_during_execution() {
+        let c = core();
+        let main = c.main_agent().unwrap();
+        let future = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339();
+        let job = c
+            .enqueue_job_with_options(
+                "delegate",
+                r#"{"objective":"mid-run deadline"}"#,
+                Some(&main.id),
+                None,
+                None,
+                Some(&future),
+            )
+            .unwrap();
+        let job_id = job.id.clone();
+        assert!(c
+            .run_next_job_with_hook(|core| {
+                // Simulate deadline expiring while the delegation is running.
+                let past = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+                let conn = core.conn.lock().unwrap();
+                conn.execute(
+                    "UPDATE jobs SET deadline_at=?1 WHERE id=?2",
+                    params![past, job_id],
+                )
+                .unwrap();
+            })
+            .unwrap());
+        let after = c.get_job(&job.id).unwrap();
+        assert_eq!(after.state, "cancelled");
+        assert_eq!(after.failure_reason.as_deref(), Some("deadline_exceeded"));
+    }
+    #[test]
+    fn delegation_memory_fate_archive_saves_to_journal_and_unknown_refused() {
+        let c = core();
+        let main = c.main_agent().unwrap();
+        // Unknown memory_fate must fail explicitly, never silently fall back to erase.
+        let bad = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"bad fate","memory_fate":"vanish"}"#,
+                Some(&main.id),
+                None,
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        let bad_after = c.get_job(&bad.id).unwrap();
+        assert_eq!(bad_after.state, "failed");
+        assert!(bad_after
+            .failure_reason
+            .unwrap_or_default()
+            .contains("unknown memory_fate"));
+
+        // memory_fate = "archive" copies temp items into creator's journal layer.
+        let ok = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"archive this finding","memory_fate":"archive"}"#,
+                Some(&main.id),
+                None,
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        let ok_after = c.get_job(&ok.id).unwrap();
+        assert_eq!(ok_after.state, "done");
+        let res: serde_json::Value = serde_json::from_str(&ok_after.result_json.unwrap()).unwrap();
+        let temp_id = res["temporary_agent"].as_str().unwrap();
+        assert!(c.list_memory(temp_id, 100).unwrap().is_empty());
+        let main_mem = c.list_memory(&main.id, 100).unwrap();
+        assert_eq!(main_mem.len(), 1);
+        assert_eq!(main_mem[0].layer, "journal");
+        assert_eq!(main_mem[0].content, "archive this finding");
+        assert!(main_mem[0]
+            .provenance_source
+            .contains(&format!("archived_from:{temp_id}")));
+        assert!(c
+            .list_audit(100)
+            .unwrap()
+            .iter()
+            .any(|e| e.action == "delegation.archived" && e.target == temp_id));
+    }
+    #[test]
+    fn delegation_uses_charter_confidentiality_and_enforces_max() {
+        let c = core();
+        let main = c.main_agent().unwrap();
+        // confidentiality C2 with max_confidentiality C2 -> message recorded as C2.
+        let ok = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"sensitive charter","confidentiality":"C2","max_confidentiality":"C2","memory_fate":"promote_to_creator"}"#,
+                Some(&main.id),
+                None,
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        assert_eq!(c.get_job(&ok.id).unwrap().state, "done");
+        let msg_conf: String = {
+            let conn = c.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT confidentiality FROM agent_messages ORDER BY created_at DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(msg_conf, "C2");
+        assert_eq!(
+            c.list_memory(&main.id, 10).unwrap()[0].confidentiality,
+            "C2"
+        );
+
+        // confidentiality C3 above max_confidentiality C1 -> refused.
+        let refused = c
+            .enqueue_job(
+                "delegate",
+                r#"{"objective":"too secret","confidentiality":"C3","max_confidentiality":"C1"}"#,
+                Some(&main.id),
+                None,
+            )
+            .unwrap();
+        assert!(c.run_next_job().unwrap());
+        let refused_after = c.get_job(&refused.id).unwrap();
+        assert_eq!(refused_after.state, "failed");
+        assert!(refused_after
+            .failure_reason
+            .unwrap_or_default()
+            .contains("confidentiality_exceeded"));
+    }
+    #[test]
+    fn cancel_finished_job_is_refused_and_preserves_state() {
+        let c = core();
+        let job = c.enqueue_job("echo", "{}", None, None).unwrap();
+        assert!(c.run_next_job().unwrap());
+        assert_eq!(c.get_job(&job.id).unwrap().state, "done");
+        assert!(c.cancel_job(&job.id).is_err());
+        let after = c.get_job(&job.id).unwrap();
+        assert_eq!(after.state, "done");
+        assert!(after.failure_reason.is_none());
+    }
+    #[test]
+    fn cancel_during_execution_is_not_overwritten_on_completion() {
+        let c = core();
+        let job = c.enqueue_job("echo", "{}", None, None).unwrap();
+        let job_id = job.id.clone();
+        assert!(c
+            .run_next_job_with_hook(|core| {
+                core.cancel_job(&job_id).unwrap();
+            })
+            .unwrap());
+        let after = c.get_job(&job.id).unwrap();
+        assert_eq!(after.state, "cancelled");
+        assert_eq!(after.failure_reason.as_deref(), Some("cancelled_by_user"));
     }
 }

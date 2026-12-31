@@ -24,14 +24,21 @@
   <button id="token-save">Save token</button>
 </section>
 <section><h2>Agents</h2><div id="agents">loading…</div></section>
-<section><h2>Plugins</h2><div id="plugins">loading…</div></section>
+<section><h2>Plugins</h2>
+  <div style="margin-bottom:.6rem;display:flex;gap:.4rem;flex-wrap:wrap">
+    <input id="plugin-path" type="text" placeholder="/local/path/to/plugin-dir" style="padding:.35rem;flex:1;min-width:12rem">
+    <button id="plugin-install">Install</button>
+  </div>
+  <div id="plugin-status" style="font-size:.85rem;margin-bottom:.4rem"></div>
+  <div id="plugins">loading…</div>
+</section>
 <section><h2>Jobs</h2>
   <button id="launch">Launch fake task</button>
   <div id="jobs">loading…</div>
 </section>
 <script>
 function authHeaders() {
-  const token = localStorage.getItem("myrias_token") || "";
+  const token = sessionStorage.getItem("myrias_token") || "";
   return token ? { "Authorization": "Bearer " + token } : {};
 }
 async function get(path) {
@@ -51,12 +58,13 @@ async function post(path, body) {
 }
 document.getElementById("token-save").onclick = () => {
   const v = document.getElementById("token-input").value.trim();
-  if (v) localStorage.setItem("myrias_token", v);
-  else localStorage.removeItem("myrias_token");
+  if (v) sessionStorage.setItem("myrias_token", v);
+  else sessionStorage.removeItem("myrias_token");
   refresh();
 };
 function renderPlugins(plugins) {
   const root = document.getElementById("plugins");
+  const status = document.getElementById("plugin-status");
   root.replaceChildren();
   if (!plugins.length) {
     root.textContent = "no plugins installed";
@@ -65,24 +73,93 @@ function renderPlugins(plugins) {
   for (const p of plugins) {
     const row = document.createElement("div");
     row.className = "row";
+    row.style.flexWrap = "wrap";
     const info = document.createElement("span");
-    info.textContent = `${p.name || p.id} (${p.family}, ${p.execution}) — ${p.state}`;
-    const btn = document.createElement("button");
+    const errText = p.last_error ? ` [last error: ${p.last_error}]` : "";
+    info.textContent = `${p.name || p.id} (${p.family}, ${p.execution}) — ${p.state}${errText}`;
+    const actions = document.createElement("span");
+    actions.style.display = "flex";
+    actions.style.gap = ".3rem";
+    actions.style.flexWrap = "wrap";
+
+    const toggleBtn = document.createElement("button");
     const isActive = p.state === "active";
-    btn.textContent = isActive ? "Disable" : "Activate";
-    btn.onclick = async () => {
+    toggleBtn.textContent = isActive ? "Disable" : "Activate";
+    toggleBtn.onclick = async () => {
       try {
         await post(`/api/v1/plugins/${encodeURIComponent(p.id)}/${isActive ? "disable" : "activate"}`);
+        status.textContent = `${p.id}: ${isActive ? "disabled" : "active"}`;
         refresh();
       } catch (e) {
-        info.textContent += ` [error: ${e.message}]`;
+        status.textContent = `error: ${e.message}`;
       }
     };
+    actions.appendChild(toggleBtn);
+
+    if (isActive) {
+      const callBtn = document.createElement("button");
+      callBtn.textContent = "Call";
+      callBtn.onclick = async () => {
+        try {
+          const payload = p.family === "harness"
+            ? { method: "run", params: { task: "ping from UI" } }
+            : { method: "complete", params: { messages: [{ role: "user", content: "ping from UI" }] } };
+          const res = await post(`/api/v1/plugins/${encodeURIComponent(p.id)}/call`, payload);
+          status.textContent = `${p.id} result: ${JSON.stringify(res.result)}`;
+        } catch (e) {
+          status.textContent = `call error: ${e.message}`;
+        }
+      };
+      actions.appendChild(callBtn);
+    }
+
+    const keepBtn = document.createElement("button");
+    keepBtn.textContent = "Uninstall (keep data)";
+    keepBtn.onclick = async () => {
+      try {
+        await post(`/api/v1/plugins/${encodeURIComponent(p.id)}/uninstall`, { keep_data: true });
+        status.textContent = `${p.id}: uninstalled (data kept)`;
+        refresh();
+      } catch (e) {
+        status.textContent = `error: ${e.message}`;
+      }
+    };
+    actions.appendChild(keepBtn);
+
+    const eraseBtn = document.createElement("button");
+    eraseBtn.textContent = "Uninstall (erase data)";
+    eraseBtn.onclick = async () => {
+      try {
+        await post(`/api/v1/plugins/${encodeURIComponent(p.id)}/uninstall`, { keep_data: false });
+        status.textContent = `${p.id}: uninstalled (data erased)`;
+        refresh();
+      } catch (e) {
+        status.textContent = `error: ${e.message}`;
+      }
+    };
+    actions.appendChild(eraseBtn);
+
     row.appendChild(info);
-    row.appendChild(btn);
+    row.appendChild(actions);
     root.appendChild(row);
   }
 }
+document.getElementById("plugin-install").onclick = async () => {
+  const path = document.getElementById("plugin-path").value.trim();
+  const status = document.getElementById("plugin-status");
+  if (!path) {
+    status.textContent = "enter a local plugin directory path";
+    return;
+  }
+  try {
+    const res = await post("/api/v1/plugins/install", { path });
+    status.textContent = `installed ${res.plugin.id}`;
+    document.getElementById("plugin-path").value = "";
+    refresh();
+  } catch (e) {
+    status.textContent = `install error: ${e.message}`;
+  }
+};
 function renderJobs(jobs) {
   const root = document.getElementById("jobs");
   root.replaceChildren();
