@@ -13,6 +13,10 @@
   scheduled watchers, and a hundred hands working while you sleep.
 </p>
 
+<p align="center">
+  <a href="https://scorecard.dev/viewer/?uri=github.com/myrias-project/myrias"><img src="https://api.scorecard.dev/projects/github.com/myrias-project/myrias/badge" alt="OpenSSF Scorecard"></a>
+</p>
+
 ---
 
 > **Status: Phase 0 vertical slice (audit fixes C1–C8 applied).** The Rust
