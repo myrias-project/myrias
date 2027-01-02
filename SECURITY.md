@@ -5,10 +5,12 @@ keys). Security issues are taken seriously even in Phase 0.
 
 ## Reporting
 
-Please report vulnerabilities privately via GitHub Security Advisories on
-this repository ("Report a vulnerability"). Do not open a public issue for
-an exploitable flaw. Include reproduction steps and the affected version or
-commit.
+Please report vulnerabilities privately via GitHub Security Advisories:
+https://github.com/myrias-project/myrias/security/advisories/new
+
+Do not open a public issue for an exploitable flaw. Include reproduction steps
+and the affected version or commit. We will acknowledge receipt of your report
+within 48 hours.
 
 ## Scope and principles
 
