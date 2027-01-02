@@ -27,7 +27,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
-age = "0.11"
+age = "0.13"
 libc = "0.2.192"
 toml = "0.9"
 sha2 = "0.10"
