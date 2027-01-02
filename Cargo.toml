@@ -30,7 +30,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 age = "0.11"
 libc = "0.2.192"
 toml = "0.9"
-sha2 = "0.10"
+sha2 = "0.11"
 subtle = "2.6.1"
 tower = { version = "0.5", features = ["util"] }
 wasmtime = { version = "=52.0.1", default-features = false, features = ["runtime", "cranelift", "component-model", "std", "async"] }
